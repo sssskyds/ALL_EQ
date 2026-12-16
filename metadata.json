@@ -1,0 +1,6 @@
+{
+  "name": "ViperFX EQ",
+  "description": "Non-root ViPER-style audio equalizer and DSP suite with 10-band EQ, curated sound presets, bass boost, stereo virtualizer, loudness limiter, and acoustic reverb.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
