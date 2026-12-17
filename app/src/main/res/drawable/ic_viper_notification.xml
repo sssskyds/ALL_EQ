@@ -5,7 +5,7 @@
     android:viewportWidth="24"
     android:viewportHeight="24"
     android:tint="#FFFFFF">
-    <!-- Stylized Equalizer / Monster Halo Glyph (Monochrome for SystemUI Status Bar & Notifications) -->
+    <!-- Stylized Equalizer Glyph (Monochrome for SystemUI Status Bar & Notifications) -->
     <path
         android:fillColor="#FFFFFF"
         android:pathData="M4,9h2v6H4V9zM8,5h2v14H8V5zM12,2h2v20h-2V2zM16,6h2v12h-2V6zM20,9h2v6h-2V9z" />

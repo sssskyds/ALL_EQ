@@ -77,9 +77,10 @@ class PcmDspProcessor {
         private const val MAX_CONV_PARTITIONS = 32
         private const val MAX_IR_SAMPLES = CONV_BLOCK * MAX_CONV_PARTITIONS
 
-        // Reverb buffer caps sized for 192 kHz (4.35x 44.1kHz)
+        // Increase MAX_AP_LEN so LARGE_HALL all-pass diffusers stay unclipped at 192 kHz
         private const val MAX_COMB_LEN = 16384
-        private const val MAX_AP_LEN = 4096
+        private const val MAX_AP_LEN = 5120
+        private const val MAX_VHE_LEN = 4096 // Up to ~21 ms @ 192 kHz
 
         // Analysis FFT
         private const val ANALYSIS_FFT_N = 256
@@ -185,9 +186,15 @@ class PcmDspProcessor {
     private var imgLowL = 0f; private var imgLowR = 0f
     private var imgMidL = 0f; private var imgMidR = 0f
 
-    // 8. All-pass filter states for Phase Shift
-    private var apPhaseL1 = 0f; private var apPhaseL2 = 0f
-    private var apPhaseR1 = 0f; private var apPhaseR2 = 0f
+    // 8. VHE+ dedicated early-reflection buffers & 4-stage feedback Phaser states
+    private val vheDelayL = FloatArray(MAX_VHE_LEN)
+    private val vheDelayR = FloatArray(MAX_VHE_LEN)
+    private var vhePos = 0
+
+    private val phStageL = FloatArray(4)
+    private val phStageR = FloatArray(4)
+    private var phPrevOutL = 0f
+    private var phPrevOutR = 0f
 
     // 9. DC-blocker & Cure Tech+ states
     private var dcPrevInL = 0f; private var dcPrevOutL = 0f
@@ -255,7 +262,6 @@ class PcmDspProcessor {
             fdlLRe[p].fill(0f); fdlLIm[p].fill(0f)
             fdlRRe[p].fill(0f); fdlRIm[p].fill(0f)
         }
-        dcPrevInL = 0f; dcPrevOutL = 0f; dcPrevInR = 0f; dcPrevOutR = 0f
     }
 
     fun resetStates() {
@@ -267,7 +273,8 @@ class PcmDspProcessor {
         clearReverbBuffers()
         mbcLp1L.fill(0f); mbcLp1R.fill(0f); mbcLp2L.fill(0f); mbcLp2R.fill(0f); mbcEnv.fill(0f)
         imgLowL = 0f; imgLowR = 0f; imgMidL = 0f; imgMidR = 0f
-        apPhaseL1 = 0f; apPhaseL2 = 0f; apPhaseR1 = 0f; apPhaseR2 = 0f
+        vheDelayL.fill(0f); vheDelayR.fill(0f); vhePos = 0
+        phStageL.fill(0f); phStageR.fill(0f); phPrevOutL = 0f; phPrevOutR = 0f
         dcPrevInL = 0f; dcPrevOutL = 0f; dcPrevInR = 0f; dcPrevOutR = 0f
         crossLpL = 0f; crossLpR = 0f
         subHarmLpL = 0f; subHarmLpR = 0f
@@ -772,9 +779,14 @@ class PcmDspProcessor {
             .toFloat()
             .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
         val haasWet = when (config.differentialIntensity) {
-            EffectIntensity.SLIGHT -> 0.38f
-            EffectIntensity.MODERATE -> 0.62f
-            EffectIntensity.EXTREME -> 0.88f
+            EffectIntensity.SLIGHT -> 0.52f
+            EffectIntensity.MODERATE -> 0.78f
+            EffectIntensity.EXTREME -> 1.00f
+        }
+        val haasCrossAmt = when (config.differentialIntensity) {
+            EffectIntensity.SLIGHT -> 0.08f
+            EffectIntensity.MODERATE -> 0.14f
+            EffectIntensity.EXTREME -> 0.22f
         }
 
         val lfoFreq = 0.25 + (config.modulationRate / 100.0) * 4.2
@@ -788,35 +800,31 @@ class PcmDspProcessor {
         }
         val convExtremeDrive = if (config.convolverIntensity == EffectIntensity.EXTREME) 1.22f else 1.0f
 
-        // Differentiated & sample-rate-scaled Schroeder Reverb
-        val spaceScale = when (config.reverbSpace) {
-            ReverbSpace.SMALL_ROOM -> 0.62f
-            ReverbSpace.MEDIUM_ROOM -> 0.88f
-            ReverbSpace.MEDIUM_HALL -> 1.12f
-            ReverbSpace.LARGE_HALL -> 1.42f
-            ReverbSpace.PLATE_STUDIO -> 0.78f
-            ReverbSpace.NONE -> 0.6f
+        // True Freeverb-scale room/hall comb lengths (RT60 ~0.45s Small Room -> ~3.0s Large Hall @ Moderate)
+        val (spaceScale, baseSpaceFb) = when (config.reverbSpace) {
+            ReverbSpace.SMALL_ROOM -> 0.68f to 0.66f
+            ReverbSpace.MEDIUM_ROOM -> 0.96f to 0.72f
+            ReverbSpace.MEDIUM_HALL -> 1.30f to 0.78f
+            ReverbSpace.LARGE_HALL -> 1.72f to 0.82f
+            ReverbSpace.PLATE_STUDIO -> 0.92f to 0.80f
+            ReverbSpace.NONE -> 0.68f to 0.60f
         }
-        val spaceFbBonus = when (config.reverbSpace) {
-            ReverbSpace.LARGE_HALL -> 0.06f
-            ReverbSpace.PLATE_STUDIO -> 0.04f
-            else -> 0f
-        }
-        val lenL1 = (780 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
-        val lenL2 = (1190 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
-        val lenR1 = (830 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
-        val lenR2 = (1260 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
-        val lenAp1 = (240 * srScale * spaceScale).toInt().coerceIn(32, MAX_AP_LEN - 1)
-        val lenAp2 = (340 * srScale * spaceScale).toInt().coerceIn(32, MAX_AP_LEN - 1)
+        val lenL1 = (1116 * srScale * spaceScale).toInt().coerceIn(96, MAX_COMB_LEN - 1)
+        val lenL2 = (1356 * srScale * spaceScale).toInt().coerceIn(96, MAX_COMB_LEN - 1)
+        val lenR1 = (1188 * srScale * spaceScale).toInt().coerceIn(96, MAX_COMB_LEN - 1)
+        val lenR2 = (1422 * srScale * spaceScale).toInt().coerceIn(96, MAX_COMB_LEN - 1)
+        val lenAp1 = (341 * srScale * spaceScale).toInt().coerceIn(48, MAX_AP_LEN - 1)
+        val lenAp2 = (556 * srScale * spaceScale).toInt().coerceIn(48, MAX_AP_LEN - 1)
 
         val revMult = config.reverbIntensity.wetMultiplier
-        val revFeedback = (0.52f + (config.reverbRoomSize / 100f) * 0.36f * revMult.coerceAtMost(1.12f) + spaceFbBonus)
-            .coerceIn(0.35f, 0.93f)
-        val revDamp = ((config.reverbDamping / 100f) * 0.65f * if (config.reverbSpace == ReverbSpace.PLATE_STUDIO) 0.55f else 1f)
-            .coerceIn(0.02f, 0.85f)
-        val revFieldSpread = 0.35f + (config.reverbSoundField / 100f) * 0.65f
+        val revFeedback = (baseSpaceFb + (config.reverbRoomSize / 100f) * 0.14f * revMult.coerceAtMost(1.25f))
+            .coerceIn(0.45f, 0.94f)
+        val revDamp = ((config.reverbDamping / 100f) * 0.58f * if (config.reverbSpace == ReverbSpace.PLATE_STUDIO) 0.50f else 1f)
+            .coerceIn(0.02f, 0.80f)
+        // Fix: 0% soundField = mono (0.50), 100% = full stereo (1.00)
+        val revFieldSpread = 0.50f + (config.reverbSoundField / 100f) * 0.50f
         val targetRevWet = if (config.reverbEnabled && config.reverbSpace != ReverbSpace.NONE) {
-            ((config.reverbWetSignal / 100f) * 0.72f * revMult).coerceIn(0f, 0.92f)
+            ((config.reverbWetSignal / 100f) * 0.78f * revMult).coerceIn(0f, 0.95f)
         } else 0f
         val targetRevDry = if (config.reverbEnabled) (config.reverbDrySignal / 100f).coerceIn(0.25f, 1.0f) else 1f
 
@@ -906,23 +914,28 @@ class PcmDspProcessor {
         val useFet = fet.enabled
         val useLimiter = config.limiterEnabled || config.agcEnabled || config.autoHeadroomProtection
 
-        // Spatializers: Field Surround + X-Wide + BBE ViVA + VHE + 3-Band Imager
+        // Spatial: Field Surround / X-Wide / BBE ViVA now COEXIST with 3-Band Stereo Imager
         val ce = config.classicEnhancers
         val surroundMult = config.surroundIntensity.wetMultiplier
         val combinedWidthPct = maxOf(
             if (config.virtualizerEnabled) (config.stereoWidth * surroundMult).toInt() else 0,
             if (ce.xWideEnabled) (ce.xWideLevel * ce.xWideIntensity.wetMultiplier).toInt() else 0,
-            if (ce.bbeVivaEnabled) (ce.bbeVivaLevel * ce.bbeVivaIntensity.wetMultiplier).toInt() else 0,
-            if (config.vheEnabled) (config.vheQuality.level * 20 * surroundMult).toInt() else 0
+            if (ce.bbeVivaEnabled) (ce.bbeVivaLevel * ce.bbeVivaIntensity.wetMultiplier).toInt() else 0
         ).coerceIn(0, 165)
-        val widthFactor = if (combinedWidthPct > 0) 1.0f + (combinedWidthPct / 100f) * 1.15f else 1f
-        val midGain = if (config.virtualizerEnabled) 1.0f + (config.midImageStrength / 100f) * 0.35f * surroundMult else 1f
-        val useMidSide = !config.stereoImagerEnabled && (widthFactor != 1f || midGain != 1f)
+        val widthFactor = if (combinedWidthPct > 0) (1.0f + (combinedWidthPct / 100f) * 1.15f).coerceAtMost(2.5f) else 1f
+        val midGain = if (config.virtualizerEnabled) 1.0f + (config.midImageStrength / 100f) * 0.30f * surroundMult else 1f
+        val useMidSide = (widthFactor != 1f || midGain != 1f)
         val use3BandImager = config.stereoImagerEnabled
         val imgMult = config.imagerIntensity.wetMultiplier
         val imgLowW = (mapWidth0To2(config.imagerLowWidth) * imgMult).coerceIn(0f, 2.6f)
         val imgMidW = (mapWidth0To2(config.imagerMidWidth) * imgMult).coerceIn(0f, 2.6f)
         val imgHighW = (mapWidth0To2(config.imagerHighWidth) * imgMult).coerceIn(0f, 2.8f)
+
+        // VHE+ dedicated early-reflection room width parameters
+        val useVhe = config.vheEnabled
+        val vheLenL = ((6.5f + config.vheQuality.level * 1.6f) * sr * 0.001).toInt().coerceIn(24, MAX_VHE_LEN - 1)
+        val vheLenR = ((9.2f + config.vheQuality.level * 1.9f) * sr * 0.001).toInt().coerceIn(24, MAX_VHE_LEN - 1)
+        val vheMix = ((0.14f + config.vheQuality.level * 0.07f) * surroundMult).coerceIn(0.08f, 0.55f)
 
         val impulse = activeImpulse
 
@@ -1058,15 +1071,12 @@ class PcmDspProcessor {
                     r = (tanh((r * axDrive).toDouble()).toFloat() / axNorm) * axMakeup
                 }
 
-                // 5. Shared delay ring buffer with fractional-delay linear interpolation
+                // 5. Shared delay line: True Haas Differential Surround + Resonant Flanger / Chorus / 4-Stage Phaser
                 if (useDelayLine) {
-                    delayBufL[delayWritePos] = l
-                    delayBufR[delayWritePos] = r
-
-                    if (useHaas) {
-                        val delayedR = readDelayLinear(delayBufR, haasDelaySamplesF)
-                        r = r * (1f - haasWet) + delayedR * haasWet
-                    }
+                    val rawL = l
+                    val rawR = r
+                    var fbInL = rawL
+                    var fbInR = rawR
 
                     if (modFx != ModulationEffect.OFF) {
                         val lfo = sin(lfoPhase).toFloat()
@@ -1075,36 +1085,44 @@ class PcmDspProcessor {
 
                         when (modFx) {
                             ModulationEffect.FLANGE, ModulationEffect.INVERT_FLANGE -> {
-                                val delaySamps = ((18f + (lfo * 0.5f + 0.5f) * 180f * modDepth.coerceAtMost(1f)) * srScale)
+                                val delaySamps = ((16f + (lfo * 0.5f + 0.5f) * 210f * modDepth.coerceAtMost(1.0f)) * srScale)
                                     .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
                                 val sign = if (modFx == ModulationEffect.INVERT_FLANGE) -1f else 1f
                                 val dL = readDelayLinear(delayBufL, delaySamps)
                                 val dR = readDelayLinear(delayBufR, delaySamps)
-                                val wetAmt = (0.62f * modDepth.coerceIn(0.2f, 1.25f))
-                                l = (l + sign * wetAmt * dL) * 0.74f
-                                r = (r + sign * wetAmt * dR) * 0.74f
+                                val fb = (0.45f * modDepth.coerceAtMost(1.1f)).coerceIn(0f, 0.52f)
+                                fbInL = (rawL + sign * fb * dL).coerceIn(-1.4f, 1.4f)
+                                fbInR = (rawR + sign * fb * dR).coerceIn(-1.4f, 1.4f)
+                                val wetAmt = (0.72f * modDepth.coerceIn(0.25f, 1.25f))
+                                l = (rawL + sign * wetAmt * dL) * 0.68f
+                                r = (rawR + sign * wetAmt * dR) * 0.68f
                             }
                             ModulationEffect.SLOW_CHORUS -> {
-                                val dLF = ((420f + (lfo * 0.5f + 0.5f) * 260f * modDepth.coerceAtMost(1f)) * srScale)
+                                val dLF = ((380f + (lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
                                     .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
-                                val dRF = ((480f + (-lfo * 0.5f + 0.5f) * 260f * modDepth.coerceAtMost(1f)) * srScale)
+                                val dRF = ((460f + (-lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
                                     .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
                                 val chL = readDelayLinear(delayBufL, dLF)
                                 val chR = readDelayLinear(delayBufR, dRF)
-                                val wetAmt = (0.46f * modDepth.coerceIn(0.2f, 1.25f))
-                                l = l * 0.68f + chL * wetAmt
-                                r = r * 0.68f + chR * wetAmt
+                                val wetAmt = (0.62f * modDepth.coerceIn(0.25f, 1.25f))
+                                l = rawL * 0.62f + chL * wetAmt
+                                r = rawR * 0.62f + chR * wetAmt
                             }
                             ModulationEffect.PHASE_SHIFT, ModulationEffect.INVERT_PHASE_SHIFT -> {
-                                val coeff = (0.2f + (lfo * 0.5f + 0.5f) * 0.65f * modDepth).coerceIn(0.05f, 0.92f)
-                                val yL1 = -coeff * l + apPhaseL1; apPhaseL1 = l + coeff * yL1
-                                val yL2 = -coeff * yL1 + apPhaseL2; apPhaseL2 = yL1 + coeff * yL2
-                                val yR1 = -coeff * r + apPhaseR1; apPhaseR1 = r + coeff * yR1
-                                val yR2 = -coeff * yR1 + apPhaseR2; apPhaseR2 = yR1 + coeff * yR2
+                                val coeff = (0.18f + (lfo * 0.5f + 0.5f) * 0.70f * modDepth).coerceIn(0.08f, 0.90f)
+                                val fb = (0.50f * modDepth.coerceAtMost(1.15f)).coerceIn(0f, 0.62f)
+                                var vL = rawL + fb * phPrevOutL
+                                var vR = rawR + fb * phPrevOutR
+                                for (st in 0 until 4) {
+                                    val yL = -coeff * vL + phStageL[st]; phStageL[st] = vL + coeff * yL; vL = yL
+                                    val yR = -coeff * vR + phStageR[st]; phStageR[st] = vR + coeff * yR; vR = yR
+                                }
+                                phPrevOutL = vL.coerceIn(-1.4f, 1.4f)
+                                phPrevOutR = vR.coerceIn(-1.4f, 1.4f)
                                 val sign = if (modFx == ModulationEffect.INVERT_PHASE_SHIFT) -1f else 1f
-                                val wetAmt = (0.72f * modDepth.coerceIn(0.2f, 1.25f))
-                                l = (l + sign * yL2 * wetAmt) * 0.74f
-                                r = (r + sign * yR2 * wetAmt) * 0.74f
+                                val wetAmt = (0.78f * modDepth.coerceIn(0.25f, 1.20f))
+                                l = (rawL * 0.68f + sign * vL * wetAmt) * 0.72f
+                                r = (rawR * 0.68f + sign * vR * wetAmt) * 0.72f
                             }
                             ModulationEffect.ROBOT_1 -> {
                                 robotPhase1 += (2.0 * PI * 92.0) / sr
@@ -1112,8 +1130,8 @@ class PcmDspProcessor {
                                 val carrier = sin(robotPhase1).toFloat()
                                 val dryMix = (1f - modDepth * 0.68f).coerceAtLeast(0.05f)
                                 val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
-                                l = l * dryMix + (l * carrier) * wetMix
-                                r = r * dryMix + (r * carrier) * wetMix
+                                l = rawL * dryMix + (rawL * carrier) * wetMix
+                                r = rawR * dryMix + (rawR * carrier) * wetMix
                             }
                             ModulationEffect.ROBOT_2 -> {
                                 robotPhase1 += (2.0 * PI * 138.0) / sr
@@ -1123,16 +1141,35 @@ class PcmDspProcessor {
                                 val carrier = 0.65f * sin(robotPhase1).toFloat() + 0.35f * cos(robotPhase2).toFloat()
                                 val dryMix = (1f - modDepth * 0.65f).coerceAtLeast(0.05f)
                                 val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
-                                l = l * dryMix + (l * carrier) * wetMix
-                                r = r * dryMix + (r * carrier) * wetMix
+                                l = rawL * dryMix + (rawL * carrier) * wetMix
+                                r = rawR * dryMix + (rawR * carrier) * wetMix
                             }
                             ModulationEffect.OFF -> Unit
                         }
                     }
+
+                    delayBufL[delayWritePos] = fbInL
+                    delayBufR[delayWritePos] = fbInR
+
+                    if (useHaas) {
+                        val delayedR = readDelayLinear(delayBufR, haasDelaySamplesF)
+                        val delayedL = readDelayLinear(delayBufL, haasDelaySamplesF)
+                        l = l - delayedR * haasCrossAmt
+                        r = r * (1f - haasWet) + delayedR * haasWet - delayedL * (haasCrossAmt * 0.5f)
+                    }
+
                     delayWritePos = (delayWritePos + 1) % MAX_DELAY_SAMPLES
                 }
 
-                // 6. True 3-Band Stereo Imager OR Field Surround Mid-Side Stage
+                // 6A. Field Surround / X-Wide / BBE ViVA Mid-Side Stage (now coexists with 3-Band Imager!)
+                if (useMidSide) {
+                    val mid = (l + r) * 0.5f * midGain
+                    val side = (l - r) * 0.5f * widthFactor
+                    l = mid + side
+                    r = mid - side
+                }
+
+                // 6B. True 3-Band Stereo Imager
                 if (use3BandImager) {
                     imgLowL += imgLowCoeff * (l - imgLowL)
                     imgLowR += imgLowCoeff * (r - imgLowR)
@@ -1149,11 +1186,19 @@ class PcmDspProcessor {
 
                     l = (lowM + lowS) + (midM + midS) + (hiM + hiS)
                     r = (lowM - lowS) + (midM - midS) + (hiM - hiS)
-                } else if (useMidSide) {
-                    val mid = (l + r) * 0.5f * midGain
-                    val side = (l - r) * 0.5f * widthFactor
-                    l = mid + side
-                    r = mid - side
+                }
+
+                // 6C. Independent VHE+ Headphone Surround Early Reflections
+                if (useVhe) {
+                    val rpL = (vhePos - vheLenL + MAX_VHE_LEN) % MAX_VHE_LEN
+                    val rpR = (vhePos - vheLenR + MAX_VHE_LEN) % MAX_VHE_LEN
+                    val refL = vheDelayL[rpL]
+                    val refR = vheDelayR[rpR]
+                    vheDelayL[vhePos] = l
+                    vheDelayR[vhePos] = r
+                    vhePos = (vhePos + 1) % MAX_VHE_LEN
+                    l = l + refR * vheMix - refL * (vheMix * 0.35f)
+                    r = r + refL * vheMix - refR * (vheMix * 0.35f)
                 }
 
                 // 7. Cure Tech+ Auditory Protection Crossfeed

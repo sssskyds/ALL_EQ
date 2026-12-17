@@ -2,7 +2,6 @@
     <string name="app_name">ViperFX EQ</string>
     <string name="nav_equalizer">Equalizer</string>
     <string name="nav_fx_rack">FX Rack</string>
-    <string name="nav_halo_rgb">Halo RGB</string>
     <string name="nav_profiles">Profiles</string>
     <string name="service_notification_channel">ViperFX Audio Engine</string>
     <string name="service_notification_title">ViperFX DSP Active</string>
@@ -14,5 +13,4 @@
     <string name="reset_flat">Flatten</string>
     <string name="audition_title">Studio Audition Synth</string>
     <string name="audition_subtitle">Real-time harmonic test bus</string>
-    <string name="iqoo_dynamic_light_title">iQOO 13 Dynamic Light</string>
 </resources>

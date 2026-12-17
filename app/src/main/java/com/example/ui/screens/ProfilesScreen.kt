@@ -598,8 +598,9 @@ private fun DriverDiagnosticsCard(diagnostics: EngineDiagnostics) {
                 TelemetryPill("31B DP", diagnostics.dynamicsProcessingAvailable, ViperEmerald)
                 TelemetryPill("5B MBC", diagnostics.mbcAvailable, ViperAmber)
                 TelemetryPill("BASS HAL", diagnostics.bassBoostAvailable, ViperAmber)
-                TelemetryPill("VIRTUALIZER", diagnostics.virtualizerAvailable, ViperCyan)
-                TelemetryPill("REVERB", diagnostics.reverbAvailable, ViperCyan)
+                TelemetryPill("SPATIAL HAL", diagnostics.spatialHalActive, ViperCyan)
+                TelemetryPill("DP STEREO", diagnostics.dpPseudoStereoActive, ViperEmerald)
+                TelemetryPill("REVERB HAL", diagnostics.reverbHalActive, ViperCyan)
             }
         }
     }

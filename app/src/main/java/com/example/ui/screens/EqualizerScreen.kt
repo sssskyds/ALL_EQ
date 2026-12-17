@@ -187,7 +187,7 @@ fun EqualizerScreen(
             bandGains = cfg.bandGains,
             liveSpectrum32 = uiState.liveSpectrum32,
             masterEnabled = cfg.masterEnabled,
-            isAudioActive = uiState.playbackState.isPlaying || uiState.haloTelemetry.systemVisualizerAttached,
+            isAudioActive = uiState.playbackState.isPlaying,
             modeLabel = cfg.eqMode.label.uppercase(),
             onSculptBand = onUpdateBand
         )

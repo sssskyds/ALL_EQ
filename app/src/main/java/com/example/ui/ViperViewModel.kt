@@ -25,10 +25,6 @@ import com.example.model.EngineDiagnostics
 import com.example.model.EqBands
 import com.example.model.EqMode
 import com.example.model.FetCompressorConfig
-import com.example.model.HaloPalette
-import com.example.model.HaloPatternMode
-import com.example.model.HaloRgbConfig
-import com.example.model.HaloRgbTelemetry
 import com.example.model.HiResAudioQuality
 import com.example.model.MbcBandConfig
 import com.example.model.ModulationEffect
@@ -55,7 +51,6 @@ import kotlin.math.roundToInt
 enum class ViperTab {
     EQUALIZER,
     FX_RACK,
-    HALO_RGB,
     PROFILES
 }
 
@@ -67,15 +62,12 @@ data class ViperUiState(
     val customDdcProfiles: List<DdcProfile> = emptyList(),
     val customConvolvers: List<ConvolverPreset> = emptyList(),
     val perAppRules: List<PerAppProfileRule> = PresetCatalog.defaultPerAppRules,
-    val haloRgbConfig: HaloRgbConfig = HaloRgbConfig(),
-    val haloTelemetry: HaloRgbTelemetry = HaloRgbTelemetry(),
     val diagnostics: EngineDiagnostics = EngineDiagnostics(),
     val playbackState: HybridPlaybackState = HybridPlaybackState(),
     val liveSpectrum32: List<Float> = List(32) { 0f },
     val selectedCategory: PresetCategory = PresetCategory.ALL,
     val searchQuery: String = "",
     val showSavePresetDialog: Boolean = false,
-    val fullScreenHaloMode: Boolean = false,
     val snackbarMessage: String? = null
 ) {
     val activeConfig: DspConfig
@@ -100,7 +92,6 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = DspRepository(appContext)
     private val engine = ViperEngineHolder.getEngine(appContext)
     private val hybridPlayer = ViperEngineHolder.getHybridPlayer(appContext)
-    private val iqooLight = ViperEngineHolder.getIqooLightController(appContext)
 
     private val _uiState = MutableStateFlow(ViperUiState())
     val uiState: StateFlow<ViperUiState> = _uiState.asStateFlow()
@@ -119,15 +110,6 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
             }
         }
 
-        engine.onSystemAudioFrame = { frame ->
-            viewModelScope.launch(Dispatchers.Main.immediate) {
-                if (!_uiState.value.playbackState.isPlaying) {
-                    _uiState.update { it.copy(liveSpectrum32 = frame.spectrum32) }
-                    iqooLight.onAudioFrame(frame, _uiState.value.haloRgbConfig)
-                }
-            }
-        }
-
         viewModelScope.launch {
             val stored = repository.storedState.first()
             engine.refreshOutputRoute()
@@ -141,8 +123,7 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
                     customPresets = stored.customPresets,
                     customDdcProfiles = stored.customDdcProfiles,
                     customConvolvers = stored.customConvolvers,
-                    perAppRules = stored.perAppRules,
-                    haloRgbConfig = stored.haloRgbConfig
+                    perAppRules = stored.perAppRules
                 )
             }
 
@@ -159,10 +140,6 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             engine.diagnostics.collect { diag -> _uiState.update { it.copy(diagnostics = diag) } }
-        }
-
-        viewModelScope.launch {
-            iqooLight.telemetry.collect { t -> _uiState.update { it.copy(haloTelemetry = t) } }
         }
 
         viewModelScope.launch {
@@ -184,20 +161,13 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
 
         viewModelScope.launch {
             hybridPlayer.analysis.collect { frame ->
-                if (_uiState.value.playbackState.isPlaying) {
-                    _uiState.update { it.copy(liveSpectrum32 = frame.spectrum32) }
-                    iqooLight.onAudioFrame(frame, _uiState.value.haloRgbConfig)
-                } else if (!_uiState.value.haloRgbConfig.useSystemVisualizer) {
-                    _uiState.update { it.copy(liveSpectrum32 = List(32) { 0f }) }
-                    iqooLight.onAudioFrame(frame, _uiState.value.haloRgbConfig)
-                }
+                val next = if (_uiState.value.playbackState.isPlaying) frame.spectrum32 else List(32) { 0f }
+                _uiState.update { it.copy(liveSpectrum32 = next) }
             }
         }
     }
 
     fun selectTab(tab: ViperTab) = _uiState.update { it.copy(selectedTab = tab) }
-
-    fun setFullScreenHalo(enabled: Boolean) = _uiState.update { it.copy(fullScreenHaloMode = enabled) }
 
     fun selectOutputRoute(route: OutputRoute) {
         val target = _uiState.value.routeConfigs[route] ?: DspConfig()
@@ -275,7 +245,13 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
                 loudnessEnabled = preset.loudnessEnabled,
                 outputGainDb = preset.outputGainDb,
                 reverbEnabled = preset.reverbEnabled,
-                reverbSpace = preset.reverbSpace
+                reverbSpace = preset.reverbSpace,
+                presetIntensity = preset.presetIntensity,
+                bassIntensity = preset.bassIntensity,
+                clarityIntensity = preset.clarityIntensity,
+                surroundIntensity = preset.surroundIntensity,
+                reverbIntensity = preset.reverbIntensity,
+                masterGateIntensity = preset.masterGateIntensity
             )
         }
         if (!silent) emitMessage("Applied \"${preset.name}\"")
@@ -512,21 +488,8 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
         mutateActiveConfig { it.copy(audioQuality = quality) }
         val pb = _uiState.value.playbackState
         if (pb.isPlaying && !pb.isLocalTrack) {
-            hybridPlayer.stop {
-                hybridPlayer.toggleAuditionSynth(
-                    onSessionReady = { sid, bitrate ->
-                        viewModelScope.launch(Dispatchers.Main.immediate) {
-                            engine.setLocalPcmBusActive(true, sid, bitrate)
-                        }
-                    },
-                    onStopped = {
-                        viewModelScope.launch(Dispatchers.Main.immediate) {
-                            engine.setLocalPcmBusActive(false)
-                            iqooLight.cancelBeatNotification()
-                        }
-                    }
-                )
-            }
+            hybridPlayer.stop()
+            toggleAuditionSynth()
         }
         val msg = if (pb.isPlaying && pb.isLocalTrack) {
             "Hi-Res Synth target set to ${quality.label} (local track uses native ${pb.activeSampleRateHz / 1000} kHz)"
@@ -555,7 +518,6 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
             onStopped = {
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     engine.setLocalPcmBusActive(false)
-                    iqooLight.cancelBeatNotification()
                 }
             }
         )
@@ -575,14 +537,12 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
             onError = { msg ->
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     engine.setLocalPcmBusActive(false)
-                    iqooLight.cancelBeatNotification()
                     emitMessage(msg)
                 }
             },
             onStopped = {
                 viewModelScope.launch(Dispatchers.Main.immediate) {
                     engine.setLocalPcmBusActive(false)
-                    iqooLight.cancelBeatNotification()
                 }
             }
         )
@@ -590,67 +550,11 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun stopLocalPlayback() {
-        iqooLight.cancelBeatNotification()
         hybridPlayer.stop {
             viewModelScope.launch(Dispatchers.Main.immediate) {
                 engine.setLocalPcmBusActive(false)
             }
         }
-    }
-
-    // --- iQOO 13 Dynamic Light / Halo RGB Controls ---
-    fun refreshHaloPermissions() {
-        iqooLight.refreshPermissionStatus()
-    }
-
-    fun updateHaloConfig(transform: (HaloRgbConfig) -> HaloRgbConfig) {
-        val updated = transform(_uiState.value.haloRgbConfig)
-        _uiState.update { it.copy(haloRgbConfig = updated) }
-        viewModelScope.launch { repository.saveHaloRgbConfig(updated) }
-    }
-
-    fun setNotificationBeatMode(enabled: Boolean) {
-        if (enabled) {
-            iqooLight.ensureSilentBeatChannel()
-        } else {
-            iqooLight.cancelBeatNotification()
-        }
-        updateHaloConfig { it.copy(notificationBeatMode = enabled) }
-        emitMessage(
-            if (enabled) "iQOO App Notification Beat Mode enabled (silent, zero audio ducking)"
-            else "iQOO App Notification Beat Mode paused"
-        )
-    }
-
-    fun triggerTestHaloPulse() {
-        val sent = iqooLight.triggerNotificationBeatPulse(
-            rgbHex = _uiState.value.haloTelemetry.activeRgbHex,
-            beatStrength = 0.95f,
-            forceTest = true
-        )
-        emitMessage(
-            if (sent) "Silent Halo pulse fired — check your iQOO 13 rear Dynamic Light!"
-            else "Allow Notifications permission to fire iQOO 13 Dynamic Light pulses"
-        )
-    }
-
-    fun setSystemVisualizerCapture(enabled: Boolean) {
-        engine.setSystemVisualizerEnabled(enabled) { ok ->
-            viewModelScope.launch(Dispatchers.Main.immediate) {
-                iqooLight.updateSystemVisualizerStatus(ok)
-                updateHaloConfig { it.copy(useSystemVisualizer = ok) }
-                emitMessage(
-                    if (ok) "Live external-app FFT capture active for iQOO Halo beats"
-                    else if (!enabled) "Switched Halo RGB to zero-permission in-app audio bus"
-                    else "System Visualizer unavailable on this session; using in-app audio bus"
-                )
-            }
-        }
-    }
-
-    fun openIqooDynamicLightSettings() {
-        val msg = iqooLight.openIqooDynamicLightSettings(appContext)
-        emitMessage(msg)
     }
 
     // --- Presets & Per-App Rules ---
@@ -690,6 +594,12 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
             outputGainDb = cfg.outputGainDb,
             reverbEnabled = cfg.reverbEnabled,
             reverbSpace = cfg.reverbSpace,
+            presetIntensity = cfg.presetIntensity,
+            bassIntensity = cfg.bassIntensity,
+            clarityIntensity = cfg.clarityIntensity,
+            surroundIntensity = cfg.surroundIntensity,
+            reverbIntensity = cfg.reverbIntensity,
+            masterGateIntensity = cfg.masterGateIntensity,
             isCustom = true
         )
         val updated = listOf(preset) + _uiState.value.customPresets
@@ -767,7 +677,6 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     override fun onCleared() {
-        iqooLight.cancelBeatNotification()
         hybridPlayer.stop()
         engine.setLocalPcmBusActive(false)
         super.onCleared()

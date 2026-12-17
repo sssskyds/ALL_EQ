@@ -1,6 +1,6 @@
 # ViperFX EQ — Build & Technical Documentation
 
-**ViperFX EQ** is a non-root Android audio equalizer, ViPER4Android-inspired DSP suite, Hi-Res 32-bit floating-point PCM processor, and **iQOO 13 Dynamic Light (Monster Halo RGB)** music visualizer built with Kotlin and Jetpack Compose (Material 3).
+**ViperFX EQ** is a non-root Android audio equalizer, ViPER4Android-inspired DSP suite, and Hi-Res 32-bit floating-point PCM processor built with Kotlin and Jetpack Compose (Material 3).
 
 ---
 
@@ -15,10 +15,9 @@
 7. [Audio DSP Engine & Non-Root Pipeline](#7-audio-dsp-engine--non-root-pipeline)
 8. [Equalizer, Presets, ViPER-DDC & Convolver](#8-equalizer-presets-viper-ddc--convolver)
 9. [Complete FX Modules & Tone/Spatial/Dynamics Catalog](#9-complete-fx-modules--tonespatialdynamics-catalog)
-10. [iQOO 13 Dynamic Light (Monster Halo RGB) Integration](#10-iqoo-13-dynamic-light-monster-halo-rgb-integration)
-11. [Persistence, File Import & Per-App Profiles](#11-persistence-file-import--per-app-profiles)
-12. [Permissions & Google Play Compliance](#12-permissions--google-play-compliance)
-13. [UI, Theming, Typography & Testing](#13-ui-theming-typography--testing)
+10. [Persistence, File Import & Per-App Profiles](#10-persistence-file-import--per-app-profiles)
+11. [Permissions & Google Play Compliance](#11-permissions--google-play-compliance)
+12. [UI, Theming, Typography & Testing](#12-ui-theming-typography--testing)
 
 ---
 
@@ -91,7 +90,7 @@ Configured in `app/build.gradle.kts`:
 - **Store Password**: `System.getenv("STORE_PASSWORD")`
 - **Key Password**: `System.getenv("KEY_PASSWORD")`
 - **Key Alias**: `"upload"`
-- **Flags**: `isCrunchPngs = false`, `isMinifyEnabled = false`, ProGuard rules from `proguard-android-optimize.txt` + `app/proguard-rules.pro`
+- **Flags**: `isCrunchPngs = false`, `isMinifyEnabled = true`, ProGuard rules from `proguard-android-optimize.txt` + `app/proguard-rules.pro`
 
 > Do **not** create or edit `local.properties`; the container provides `ANDROID_SDK_ROOT` automatically. Never modify `debug.keystore` or `signingConfigs`.
 
@@ -170,28 +169,25 @@ Run commands from the project root using the Gradle wrapper:
         │   ├── java/com/example/
         │   │   ├── MainActivity.kt           # Edge-to-edge host + ViperFxTheme
         │   │   ├── model/
-        │   │   │   ├── AudioModels.kt        # Enums, DspConfig, EqBands resampling, Halo telemetry
+        │   │   │   ├── AudioModels.kt        # Enums, DspConfig, EqBands resampling, EffectIntensity
         │   │   │   └── PresetCatalog.kt      # 32 presets, 15 DDC profiles, 6 Convolvers, per-app rules
         │   │   ├── data/
-        │   │   │   ├── DspRepository.kt      # DataStore persistence (per-route JSON serialization)
-        │   │   │   └── FileImportHelper.kt   # SAF .vdc / .irs / .wav parser & audio metadata reader
+        │   │   │   ├── DspRepository.kt      # DataStore persistence (per-route & custom preset JSON)
+        │   │   │   └── FileImportHelper.kt   # SAF .vdc (SOS biquad) / .irs / .wav parser
         │   │   ├── audio/
-        │   │   │   ├── ViperAudioEngine.kt   # Non-root AudioEffect HAL engine (priority 1000)
+        │   │   │   ├── ViperAudioEngine.kt   # Non-root AudioEffect HAL + DP L/R pseudo-stereo (prio 1000)
         │   │   │   ├── PcmDspProcessor.kt    # Zero-allocation 32-bit float studio DSP engine
         │   │   │   ├── HybridAudioPlayer.kt  # Hi-Res 48/96/192 kHz 32F player & Audition Synth
-        │   │   │   ├── IqooDynamicLightController.kt # iQOO 13 App Notification Beat Mode + Halo RGB
         │   │   │   └── ViperDspService.kt    # Persistent ForegroundService (mediaPlayback) & Holder
         │   │   └── ui/
         │   │       ├── ViperViewModel.kt     # Unidirectional StateFlow + live DSP bindings
-        │   │       ├── ViperApp.kt           # Adaptive NavigationBar / NavigationRail shell & header
+        │   │       ├── ViperApp.kt           # Adaptive 3-tab NavigationBar / NavigationRail shell
         │   │       ├── components/
-        │   │       │   ├── EqVisualizers.kt          # Spectrum analyzer, live spline EQ, vertical faders
-        │   │       │   ├── HaloRgbVisualizerCanvas.kt# 60-FPS Monster Halo RGB custom Canvas
-        │   │       │   └── StudioRackComponents.kt   # Hardware rack cards, switches, sliders, meters
+        │   │       │   ├── EqVisualizers.kt        # Spectrum analyzer, live spline EQ, vertical faders
+        │   │       │   └── StudioRackComponents.kt # Hardware rack cards, switches, sliders, meters
         │   │       ├── screens/
-        │   │       │   ├── EqualizerScreen.kt # Hi-Res player, EQ mode picker, faders/spline, Bass/Clarity
+        │   │       │   ├── EqualizerScreen.kt # Hi-Res player, EQ mode picker, faders/spline, intensities
         │   │       │   ├── FxRackScreen.kt    # DDC, Convolver, Tone, Spatial, Reverb, Dynamics, Gate
-        │   │       │   ├── HaloVisualizerScreen.kt # iQOO 13 Dynamic Light setup, beat triggers, patterns
         │   │       │   └── ProfilesScreen.kt  # 32 presets, custom saves, .vdc/.irs import, per-app & diag
         │   │       └── theme/
         │   │           ├── Color.kt           # Studio Obsidian palette tokens
@@ -203,8 +199,8 @@ Run commands from the project root using the Gradle wrapper:
         │       ├── drawable/                  # Adaptive foreground & background layers
         │       └── values/                    # strings.xml, colors.xml, themes.xml
         └── test/java/com/example/
-            ├── PcmDspProcessorTest.kt         # Runtime EQ boost/cut, channel pan, ViPER Bass RMS checks
-            ├── ExampleRobolectricTest.kt      # Robolectric SDK 36 context & resources test
+            ├── PcmDspProcessorTest.kt         # DSP regression suite (EQ, MBC, Convolver, Spatial, Reverb)
+            ├── ExampleRobolectricTest.kt      # Robolectric SDK 36 context & ViperDspService test
             └── ExampleUnitTest.kt             # Baseline JVM arithmetic verification
 ```
 
@@ -212,7 +208,7 @@ Run commands from the project root using the Gradle wrapper:
 
 ## 7. Audio DSP Engine & Non-Root Pipeline
 
-ViperFX EQ uses a **dual-path, glitch-free, zero-double-processing architecture** tailored for unrooted Android 7–16 devices (including OriginOS / FuntouchOS on iQOO 13):
+ViperFX EQ uses a **dual-path, glitch-free, zero-double-processing architecture** tailored for unrooted Android 7–16 devices:
 
 ### Path A: In-App Hi-Res 32-bit Floating-Point PCM Engine (`HybridAudioPlayer` + `PcmDspProcessor`)
 Used when playing local lossless/Hi-Res files (`FLAC`, `WAV`, `AAC`, `MP3`, `OGG`, etc. via `MediaExtractor` + `MediaCodec`) or the built-in **Hi-Res Studio Audition Synth**:
@@ -223,23 +219,22 @@ Used when playing local lossless/Hi-Res files (`FLAC`, `WAV`, `AAC`, `MP3`, `OGG
   - `HIRES_96K_32F`: **96 kHz • 32-bit Float Hi-Res** (`6.14 Mbps`, default)
   - `ULTRA_192K_32F`: **192 kHz • 32-bit Float Master** (`12.29 Mbps`)
 - **Glitch Prevention**:
-  - Hardware-safe `AudioTrack` ring buffer (`~110 ms` / `4×` `minBufferSize`) prevents underruns while keeping slider response snappy.
-  - Zero runtime heap allocations in `PcmDspProcessor.processStereoFloat()` (pre-allocated biquad arrays, delay lines, FIR convolution rings, FFT/Goertzel bins, and reverb comb/all-pass buffers).
+  - Hardware-safe `AudioTrack` ring buffer (`~110 ms` / `3×` `minBufferSize`) prevents underruns while keeping slider response snappy.
+  - Zero runtime heap allocations in `PcmDspProcessor.processStereoFloat()` (pre-allocated biquad arrays, delay lines, partitioned FFT overlap-add FDL buffers, VHE+ early-reflection delays, 4-stage feedback phaser states, and Freeverb-scale reverb comb/all-pass buffers).
   - Automatic `ENCODING_PCM_FLOAT` → `16-bit PCM` OEM fallback if a device DAC rejects float PCM.
-  - Synchronized `trackLock` guards `AudioTrack.write` against teardown/restart races.
-- **No Double-Processing**: Whenever `HybridAudioPlayer` starts, it notifies `ViperAudioEngine.setLocalPcmBusActive(true)`, bypassing redundant HAL effects on the local `AudioTrack` session so DSP runs once in clean 32-bit float.
+  - Lock-free `AudioTrack.write` path: `stop()` unblocks pending writes outside locks via `track.pause()`, and the audio coroutine releases the track exclusively in `finally`.
+- **No Double-Processing**: Whenever `HybridAudioPlayer` starts, it notifies `ViperAudioEngine.setLocalPcmBusActive(true)`, bypassing redundant HAL effects on Session `#0` and clearing `hasControl = true` so DSP runs once in clean 32-bit float.
 
 ### Path B: System-Wide Non-Root AudioEffect HAL (`ViperAudioEngine`)
 For external media apps (Spotify, YouTube Music, Apple Music, Tidal, local players):
 
 - **Session Attachment**: Listens for `AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION` / `CLOSE_AUDIO_EFFECT_CONTROL_SESSION` to attach directly to external playback sessions, or falls back to **Global Output Mix (`sessionId = 0`)** when `globalMixMode = true`.
-- **Priority Ownership & Control Recovery**: Allocates effects at `AUDIO_EFFECT_PRIORITY = 1000` (overriding default OEM priority `0` effects like DeepX/Monster Sound) and calls `recoverControlIfNeeded()` whenever `hasControl()` returns false.
-- **API 28+ `DynamicsProcessing` (31-Band Fixed ISO Grid)**:
-  - Uses 31 fixed bands (`FIXED_HW_FREQS_31` from `20 Hz` to `20 kHz`) with **true geometric upper cutoff frequencies** (`sqrt(f[i] * f[i+1])`) so every band maps cleanly to its center pitch.
-  - Keeps `PostEq`, `Mbc`, and `Limiter` enabled with transparent unity defaults (`0 dB` gain / `1.0` ratio) when bypassed—avoiding Qualcomm/Vivo HAL pipeline resets and crackling when toggling modules.
-  - Applies instant incremental changes via `setPostEqBandAllChannelsTo()`, `setMbcBandAllChannelsTo()`, and per-channel `setInputGainbyChannel(0/1)`.
-- **Legacy HAL Chain (Fallback / Spatial / Reverb)**: `Equalizer`, `BassBoost`, `Virtualizer`, `LoudnessEnhancer`, and `PresetReverb`.
-- **Zero-Delay Runtime Dispatch**: Runs on a dedicated `ViperAudioFxThread` (`THREAD_PRIORITY_AUDIO`). First slider/toggle changes apply immediately (`0 ms`), with `16 ms` (`SLIDER_COALESCE_MS`) batching only during continuous drags—no OFF/ON cycling required.
+- **Priority Ownership & Control Guarding**: Allocates effects at `AUDIO_EFFECT_PRIORITY = 1000`, guards `dp` Binder IPC writes against `dpHasControl`, and applies cooldown-bounded (`2500 ms`) re-attachment without recursion.
+- **API 28+ `DynamicsProcessing` (31-Band Fixed ISO Grid + L/R Pseudo-Stereo)**:
+  - Uses 31 fixed bands (`FIXED_HW_FREQS_31` from `20 Hz` to `20 kHz`) with **true geometric upper cutoff frequencies** (`sqrt(f[i] * f[i+1])`).
+  - Applies independent per-channel Post-EQ (`setPostEqBandByChannelIndex(0/1)`) with zero-sum complementary L/R pseudo-stereo decorrelation (`250 Hz – 12.5 kHz`) whenever spatial widening is enabled, alongside 5-band MBC, per-channel gain/pan, and Limiter.
+- **Legacy HAL Chain (Fallback / Spatial / Reverb)**: `Equalizer`, `BassBoost`, `Virtualizer` (`hasControl()` + `forceVirtualizationMode` verification), `LoudnessEnhancer`, and `PresetReverb` (`hasControl()` verification).
+- **Zero-Delay Runtime Dispatch**: Runs on `ViperAudioFxThread` (`THREAD_PRIORITY_AUDIO`). First slider/toggle changes apply immediately (`0 ms`), with `16 ms` (`SLIDER_COALESCE_MS`) batching only during continuous drags—no OFF/ON cycling required.
 
 ### Headroom & Route Protection
 - `autoHeadroomProtection` computes positive boost peak across EQ, DDC, Bass, Clarity, and Enhancers and applies transparent attenuation (`10^(-excess * 0.35 / 20)`) before the saturation/limiter stages.
@@ -265,7 +260,7 @@ Switching modes preserves the active curve via logarithmic frequency interpolati
 - **Custom `.vdc` Import (`FileImportHelper.importVdcProfile`)**: Parses standard ViPER4Android `.vdc` biquad/coefficient text files into 10-band frequency-response magnitudes.
 - **6 Built-In Convolver Impulse Presets + `.irs` / `.wav` Import**:
   - Built-in IRS models: Studer Tape, Neumann Concert Hall, Dolby Pro Logic II, BBE Sonic Maximizer, Abbey Road Plate, Harman Studio Reference.
-  - `FileImportHelper.importConvolverFile` decodes `16-bit`, `24-bit`, `32-bit` PCM and `32-bit float` mono/stereo/quad WAV/IRS files into a normalized 64-tap stereo FIR kernel + FFT spectral preview, plus `convolverCrossChannelPct` (`0–100%`).
+  - `FileImportHelper.importIrsFile` decodes `16-bit`, `24-bit`, `32-bit` PCM and `32-bit float` mono/stereo/quad WAV/IRS files into a normalized up to `16,384`-tap partitioned 1024-pt FFT overlap-add kernel + spectral preview, plus `convolverCrossChannelPct` (`0–100%`).
 
 ---
 
@@ -278,78 +273,51 @@ Implemented in 32-bit float (`PcmDspProcessor`) and mirrored to the HAL (`ViperA
 | **Clarity & Restoration** | **Spectrum Extension (VSE)** (Strength %), **ViPER Clarity** (`Natural`, `OZone+`, `XHiFi` + dB gain) |
 | **Bass & Headphone System** | **ViPER Bass** (`Natural Bass`, `Pure Bass+`, `Subwoofer`, target Hz, dB boost), **Dynamic System** (7 listening devices + Dynamic Bass %) |
 | **Analog & Classic Suites** | **Tube Simulator (6N1J)** (even-harmonic saturation), **AnalogX** (Class-A warmth: `Slight`, `Moderate`, `Extreme`), **Classic Enhancers** (`X-Bass`, `X-Wide`, `BBE`, `BBE ViVA`, `Crystalizer`, `AM3D`, `Bongiovi DPS`) |
-| **Spatial & Surround** | **Field Surround** (Stereo Width + Mid Image), **Differential Surround** (`1–20 ms` Haas delay), **Headphone Surround+ (VHE)** (`Slight..Level 4`), **3-Band Stereo Imager** (Low / Mid / High width) |
-| **Reverb & Modulation** | **Reverberation** (`Dry Studio..Plate Reverb` + Room Size, Sound Field, Damping, Wet, Dry), **7 Modulation FX** (`Flange`, `Invert Flange`, `Slow Chorus`, `Phase Shift`, `Invert Phase Shift`, `Robot 1`, `Robot 2` + Depth/Rate) |
+| **Spatial & Surround** | **Field Surround** (Stereo Width + Mid Image, coexists with 3-Band Imager + HAL DP Pseudo-Stereo), **Differential Surround** (`1–20 ms` Haas delay + subtle crossfeed), **Headphone Surround+ (VHE)** (independent early reflections), **3-Band Stereo Imager** (Low / Mid / High width) |
+| **Reverb & Modulation** | **Reverberation** (Freeverb-scale `Small Room..Plate Studio` + Room Size, Sound Field, Damping, Wet, Dry), **7 Modulation FX** (`Flange`/`Invert Flange` with resonant feedback, `Slow Chorus`, 4-stage feedback `Phase Shift`/`Invert Phase Shift`, `Robot 1`, `Robot 2` + Depth/Rate) |
 | **Dynamics & Protection** | **Playback Gain Control / AGC** (`Slight..Extreme`, Max Gain X, Max Output dB, Target LUFS), **5-Band Multiband Compressor (MBC)** (`Sub 90 Hz`, `Low 280 Hz`, `Mid 1.2 kHz`, `Hi-Mid 4.5 kHz`, `Air 16 kHz`), **FET Compressor** (Threshold, Ratio, Knee, Attack, Release, Makeup), **Auditory System Protection (Cure Tech+)** (binaural crossfeed + HF fatigue roll-off) |
-| **Output & Master Gate** | **Speaker Optimization**, **Loudness Enhancer**, **Output Gain (dB)**, **L/R Channel Pan**, **Master Limiter** (Threshold dB + DC Blocker) |
+| **Output & Master Gate** | **Speaker Optimization**, **Loudness Enhancer**, **Output Gain (dB)**, **L/R Channel Pan**, **Master Limiter** (C1 soft knee, Threshold dB & DC Blocker) |
 
 ---
 
-## 10. iQOO 13 Dynamic Light (Monster Halo RGB) Integration
-
-Managed by `IqooDynamicLightController` and **Halo RGB** (`HaloVisualizerScreen`):
-
-### Primary Hardware Strategy: App Notification Beat Mode
-On unrooted OriginOS / FuntouchOS (iQOO 13 global `I2401` and CN `V2408A`), the rear **Monster Halo RGB** light is governed by system Dynamic Light policies rather than public third-party LED APIs:
-
-1. **Silent Zero-Ducking Channel**: Creates `NotificationChannel("viperfx_iqoo_halo_beat_pulse", IMPORTANCE_DEFAULT)` with `setSound(null, null)`, `enableVibration(false)`, `setShowBadge(false)`, and `setSilent(true)` so beat pulses **never duck music volume, play chimes, or vibrate**.
-2. **Beat-Synchronized Transient Pulses**: Analyzes live Bass (`25–150 Hz`) and beat transients from `HybridAudioPlayer` (or optional system `Visualizer` 512-bin FFT). When energy crosses `beatTriggerThresholdPct` (`30–90%`, default `58%`) outside `beatCooldownMs` (`600–3000 ms`, default `1100 ms`), an asynchronous coroutine cancels `BEAT_NOTIFICATION_ID = 4099`, waits `28 ms`, and posts an auto-expiring (`750 ms` timeout) silent status notification to trigger the iQOO 13 Dynamic Light pulse.
-3. **1-Tap Settings Deep-Link**: `openIqooDynamicLightSettings()` tries Vivo/iQOO settings activities (`VivoLightSettingsActivity`, `AmbientLightActivity`, `DynamicEffectsActivity`) with graceful fallback to Display/Settings.
-
-### 3-Step User Setup on iQOO 13
-1. Open **System Settings → Dynamic Effects → Dynamic Light → Notifications → Notification Apps** and enable **ViperFX EQ**.
-2. Grant Android **Notifications (`POST_NOTIFICATIONS`)** permission inside the **Halo RGB** tab.
-3. Tap **Test Notification Beat Pulse** in the app to verify the rear Halo ring flashes on demand without interrupting audio.
-
-### On-Screen 60-FPS Monster Halo Visualizer
-- `MonsterHaloVisualizerCanvas` renders a segmented radial Monster Halo ring, inner 32-band circular spectrum, ambient glow, and full-screen mode (`BackHandler` supported).
-- **6 Pattern Modes**: `Monster Pulse`, `Spectrum Comet`, `Cyber Wave`, `Bass / Treble Split`, `Fluid Rainbow`, `Beat Strobe`.
-- **5 Palettes**: `iQOO Motorsport`, `ViPER Emerald`, `Cyber Neon`, `Tube Amber`, `Aurora RGB`.
-- Optional legacy `vivo_light_service` binder/system-service reflection bridge (off by default).
-
----
-
-## 11. Persistence, File Import & Per-App Profiles
+## 10. Persistence, File Import & Per-App Profiles
 
 - **DataStore (`viperfx_pro_store`)**: Implemented in `DspRepository.kt` using `Preferences DataStore` + structured `JSONObject`/`JSONArray` serialization:
-  - Per-route configs (`route_cfg_v2_HEADSET`, `BLUETOOTH`, `SPEAKER`, `USB_DAC`) with route-tailored defaults (e.g., Speaker Optimization on `SPEAKER`, iQOO TWS DDC on `BLUETOOTH`, Acoustic Studio on `USB_DAC`).
-  - Custom Presets (`custom_presets_json`), Custom DDCs (`custom_ddcs_json`), Custom Convolvers (`custom_convolvers_json`), Per-App Profile Rules (`per_app_rules_json`), and Halo RGB Config (`halo_rgb_config_json`).
+  - Per-route configs (`route_cfg_v2_HEADSET`, `BLUETOOTH`, `SPEAKER`, `USB_DAC`) with route-tailored defaults.
+  - Custom Presets (`custom_presets_json`, including preset and per-module intensity modes), Custom DDCs (`custom_ddcs_json`), Custom Convolvers (`custom_convolvers_json`), and Per-App Profile Rules (`per_app_rules_json`).
 - **Storage Access Framework (`ActivityResultContracts.OpenDocument`)**: Zero-permission SAF pickers for local audio playback, `.vdc` ViPER-DDC import, and `.irs`/`.wav` Convolver impulse import.
 - **Per-App Auto-Profiles**: Matches active external audio sessions (`EXTRA_PACKAGE_NAME`) against user-configured rules (defaulting to Spotify, YouTube, Apple Music, Poweramp, VLC) and switches presets automatically.
 
 ---
 
-## 12. Permissions & Google Play Compliance
+## 11. Permissions & Google Play Compliance
 
 Declared in `app/src/main/AndroidManifest.xml`:
 
 | Permission | Type | Purpose |
 |---|---|---|
 | `MODIFY_AUDIO_SETTINGS` | Normal (Install-time) | Attach `AudioEffect` sessions & configure output mix |
-| `FOREGROUND_SERVICE` | Normal (Install-time) | Keep non-root DSP & active Halo sync alive in background |
+| `FOREGROUND_SERVICE` | Normal (Install-time) | Keep non-root DSP & session hook alive in background |
 | `FOREGROUND_SERVICE_MEDIA_PLAYBACK` | Normal (Install-time) | Android 14+ typed FGS (`foregroundServiceType="mediaPlayback"`) |
-| `POST_NOTIFICATIONS` | Runtime (API 33+) | Persistent DSP notification (`4041`) + silent iQOO 13 beat pulses (`4099`) |
-| `RECORD_AUDIO` | Runtime (Optional) | Optional Android `Visualizer` FFT capture for external music apps |
+| `POST_NOTIFICATIONS` | Runtime (API 33+) | Persistent DSP foreground notification (`4041`) |
 
 **Google Play Policy Alignment**:
-- No `READ_EXTERNAL_STORAGE` or `READ_MEDIA_AUDIO` permissions; all file/impulse selection uses Android Storage Access Framework (`OpenDocument`).
-- No dynamic code loading, no hidden background recording (in-app Hi-Res playback/synth uses internal PCM analysis with zero `RECORD_AUDIO` prompt needed).
+- No `READ_EXTERNAL_STORAGE`, `READ_MEDIA_AUDIO`, or `RECORD_AUDIO` permissions; all file/impulse selection uses Android Storage Access Framework (`OpenDocument`).
+- No dynamic code loading or background audio capture.
 
 ---
 
-## 13. UI, Theming, Typography & Testing
+## 12. UI, Theming, Typography & Testing
 
 ### Visual Design & Layout
 - **Studio Obsidian Palette (`Color.kt`, `Theme.kt`)**:
   - Surfaces: `#0B0D10` (`ViperObsidian`), `#12161C` (`ViperRack`), `#1A2029` (`ViperPanel`), `#222A35` (`ViperSlot`)
   - Accents: `#00E676` (`ViperEmerald` — active DSP), `#FFB300` (`ViperAmber` — tube/analog), `#26C6DA` (`ViperCyan` — spatial/FFT), `#FF5252` (`ViperCoral` — peak/warning)
 - **Bundled Typography (`Type.kt`, `res/font/`)**: `space_grotesk.ttf`, `inter.ttf`, and `jetbrains_mono.ttf` (used for tabular dB, Hz, ms, LUFS, and bitrate readouts).
-- **Adaptive Navigation (`ViperApp.kt`)**: Switches automatically between bottom `NavigationBar` (`< 720.dp`) and side `NavigationRail` (`>= 720.dp`) across 4 primary tabs (`Equalizer`, `FX Rack`, `Halo RGB`, `Profiles`), with `BackHandler` support for secondary tabs and full-screen Halo mode.
-- **UI Automation Identifiers**: Interactive buttons, toggles, nav items, and dialogs expose `Modifier.testTag(...)` in `snake_case` (e.g., `master_power_toggle`, `nav_equalizer`, `nav_fx_rack`, `nav_halo_rgb`, `nav_profiles`, `audition_toggle_button`, `save_preset_button`, `flatten_eq_button`).
+- **Adaptive Navigation (`ViperApp.kt`)**: Switches automatically between bottom `NavigationBar` (`< 600.dp`) and side `NavigationRail` (`>= 600.dp`) across 3 primary tabs (`Equalizer`, `FX Rack`, `Profiles`), with `BackHandler` support for secondary tabs.
+- **UI Automation Identifiers**: Interactive buttons, toggles, nav items, and dialogs expose `Modifier.testTag(...)` in `snake_case` (e.g., `master_power_button`, `nav_equalizer`, `nav_fx_rack`, `nav_profiles`, `audition_toggle_card`, `spatial_routing_banner`, `save_preset_button`, `flatten_eq_button`).
 
 ### Automated Test Suite (`app/src/test/java/com/example/`)
-1. **`PcmDspProcessorTest.kt`**:
-   - `eqBoostAndCutReflectImmediatelyAtRuntime`: Verifies 62 Hz sine RMS increases (`> 1.8x`) at `+10 dB` and drops (`< 0.55x`) at `-10 dB` immediately at `96 kHz` without toggling `masterEnabled`.
-   - `channelPanAndViperBassReflectAccurately`: Verifies full-right `channelPan` attenuation (`> 3.0x` L/R separation), `Subwoofer` ViPER Bass gain at `55 Hz` (`> 1.5x` RMS), and finite clamped (`<= 1.0f`) float outputs.
-2. **`ExampleRobolectricTest.kt`**: Runs against Robolectric `@Config(sdk = [36])` verifying application `Context` and `R.string.app_name` (`"ViperFX EQ"`).
+1. **`PcmDspProcessorTest.kt`**: Comprehensive DSP regression tests verifying runtime EQ boost/cut, ViPER Bass / Clarity / VSE / Dynamic System / AnalogX / Tube 6N1J / Classic Enhancers / Speaker Optimization intensity ladders, Spatial Haas / Field Surround / VHE+ / 3-Band Imager coexistence, Freeverb-scale Reverb tails, 4-stage feedback Phaser & resonant Flanger stability, 5-Band MBC / FET / AGC / Cure Tech+ / C1 Limiter, and Partitioned FFT Convolver + DC-blocker continuity + `.vdc` SOS biquad parsing.
+2. **`ExampleRobolectricTest.kt`**: Runs against Robolectric `@Config(sdk = [36])` verifying application `Context`, `R.string.app_name` (`"ViperFX EQ"`), and `ViperDspService` lifecycle.
 3. **`ExampleUnitTest.kt`**: Baseline JVM unit test sanity check.

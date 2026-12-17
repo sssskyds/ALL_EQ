@@ -336,11 +336,42 @@ private fun EnhancerToggleSlider(
 @Composable
 private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewModel) {
     val cfg = uiState.activeConfig
+    val diag = uiState.diagnostics
+    val isPcmLive = uiState.playbackState.isPlaying || diag.localPcmActive
+
+    Surface(
+        modifier = Modifier.fillMaxWidth().testTag("spatial_routing_banner"),
+        shape = RoundedCornerShape(14.dp),
+        color = if (isPcmLive) ViperEmerald.copy(alpha = 0.12f) else ViperCyan.copy(alpha = 0.12f),
+        border = BorderStroke(1.dp, if (isPcmLive) ViperEmerald.copy(alpha = 0.45f) else ViperCyan.copy(alpha = 0.45f))
+    ) {
+        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                text = if (isPcmLive) {
+                    "32-bit Float PCM Bus Active — Full Haas, VHE+, 3-Band Imager, Reverb & Modulation FX live."
+                } else {
+                    "External App Mode — Field Surround uses DynamicsProcessing L/R Pseudo-Stereo${if (diag.virtualizerStrengthSupported) " + HAL Virtualizer" else ""}. Modulation FX, Haas delay & full Wet/Dry Reverb run on the in-app 32-bit PCM player/synth."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = ViperInkPrimary
+            )
+            if (!isPcmLive) {
+                Button(
+                    onClick = vm::toggleAuditionSynth,
+                    colors = ButtonDefaults.buttonColors(containerColor = ViperCyan, contentColor = ViperOnEmerald),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.testTag("spatial_preview_synth_button")
+                ) {
+                    Text("Preview Full Spatial & FX on Synth", style = MaterialTheme.typography.labelLarge)
+                }
+            }
+        }
+    }
 
     // 1. Field Surround & Headphone Surround+ (VHE)
     StudioModuleCard(
         title = "Field Surround & VHE+",
-        subtitle = "Stereo soundstage width, mid image & virtual headphone surround",
+        subtitle = "Stereo soundstage width, mid image & independent early-reflection surround",
         icon = Icons.Filled.SpatialAudio,
         accentColor = ViperCyan,
         enabled = cfg.virtualizerEnabled || cfg.vheEnabled,
@@ -367,36 +398,43 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
         }
     }
 
-    // 2. Differential Surround (Haas ms Delay) & 3-Band Stereo Imager
+    // 2A. Differential Surround (Haas ms Delay)
     StudioModuleCard(
-        title = "Differential Haas & 3-Band Imager",
-        subtitle = "Millisecond stereo Haas delay + Low/Mid/High stereo separation",
+        title = "Differential Surround (Haas)",
+        subtitle = "Millisecond L/R Haas delay for ultra-wide 3D stereo imaging",
         icon = Icons.Filled.SurroundSound,
         accentColor = ViperEmerald,
-        enabled = cfg.differentialSurroundEnabled || cfg.stereoImagerEnabled,
-        switchTag = "switch_diff_imager",
-        onToggle = { en -> vm.setDifferentialSurroundEnabled(en); vm.setStereoImagerEnabled(en) }
+        enabled = cfg.differentialSurroundEnabled,
+        switchTag = "switch_haas",
+        badge = "PCM DSP",
+        onToggle = vm::setDifferentialSurroundEnabled
     ) {
-        SettingToggleRow("Differential Surround (Haas)", "Creates ultra-wide 3D stereo image", cfg.differentialSurroundEnabled, "switch_haas", ViperEmerald, vm::setDifferentialSurroundEnabled)
-        if (cfg.differentialSurroundEnabled) {
-            IntensityModeRow(cfg.differentialIntensity, ViperEmerald, "Haas Intensity", "haas_intensity", vm::setDifferentialIntensity)
-            LabeledStudioSlider("Channel Delay", "${cfg.differentialDelayMs} ms", cfg.differentialDelayMs.toFloat(), 1f..20f, ViperEmerald, "slider_haas_ms") {
-                vm.setDifferentialDelayMs(it.roundToInt())
-            }
+        IntensityModeRow(cfg.differentialIntensity, ViperEmerald, "Haas Intensity", "haas_intensity", vm::setDifferentialIntensity)
+        LabeledStudioSlider("Channel Delay", "${cfg.differentialDelayMs} ms", cfg.differentialDelayMs.toFloat(), 1f..20f, ViperEmerald, "slider_haas_ms") {
+            vm.setDifferentialDelayMs(it.roundToInt())
         }
-        Spacer(modifier = Modifier.height(8.dp))
-        SettingToggleRow("3-Band Stereo Imager", "Independent width for Low, Mid & High bands", cfg.stereoImagerEnabled, "switch_imager", ViperCyan, vm::setStereoImagerEnabled)
-        if (cfg.stereoImagerEnabled) {
-            IntensityModeRow(cfg.imagerIntensity, ViperCyan, "Imager Intensity", "imager_intensity", vm::setImagerIntensity)
-            LabeledStudioSlider("Low Band Width", "${cfg.imagerLowWidth}%", cfg.imagerLowWidth.toFloat(), 0f..100f, ViperAmber, "slider_imager_low") {
-                vm.setImagerBands(it.roundToInt(), cfg.imagerMidWidth, cfg.imagerHighWidth)
-            }
-            LabeledStudioSlider("Mid Band Width", "${cfg.imagerMidWidth}%", cfg.imagerMidWidth.toFloat(), 0f..100f, ViperEmerald, "slider_imager_mid") {
-                vm.setImagerBands(cfg.imagerLowWidth, it.roundToInt(), cfg.imagerHighWidth)
-            }
-            LabeledStudioSlider("High Band Width", "${cfg.imagerHighWidth}%", cfg.imagerHighWidth.toFloat(), 0f..100f, ViperCyan, "slider_imager_high") {
-                vm.setImagerBands(cfg.imagerLowWidth, cfg.imagerMidWidth, it.roundToInt())
-            }
+    }
+
+    // 2B. Independent 3-Band Stereo Imager
+    StudioModuleCard(
+        title = "3-Band Stereo Imager",
+        subtitle = "Independent width sculpting for Low, Mid & High bands (coexists with Field Surround)",
+        icon = Icons.Filled.GraphicEq,
+        accentColor = ViperCyan,
+        enabled = cfg.stereoImagerEnabled,
+        switchTag = "switch_imager",
+        badge = "3-BAND",
+        onToggle = vm::setStereoImagerEnabled
+    ) {
+        IntensityModeRow(cfg.imagerIntensity, ViperCyan, "Imager Intensity", "imager_intensity", vm::setImagerIntensity)
+        LabeledStudioSlider("Low Band Width", "${cfg.imagerLowWidth}%", cfg.imagerLowWidth.toFloat(), 0f..100f, ViperAmber, "slider_imager_low") {
+            vm.setImagerBands(it.roundToInt(), cfg.imagerMidWidth, cfg.imagerHighWidth)
+        }
+        LabeledStudioSlider("Mid Band Width", "${cfg.imagerMidWidth}%", cfg.imagerMidWidth.toFloat(), 0f..100f, ViperEmerald, "slider_imager_mid") {
+            vm.setImagerBands(cfg.imagerLowWidth, it.roundToInt(), cfg.imagerHighWidth)
+        }
+        LabeledStudioSlider("High Band Width", "${cfg.imagerHighWidth}%", cfg.imagerHighWidth.toFloat(), 0f..100f, ViperCyan, "slider_imager_high") {
+            vm.setImagerBands(cfg.imagerLowWidth, cfg.imagerMidWidth, it.roundToInt())
         }
     }
 

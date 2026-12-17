@@ -21,9 +21,6 @@ object ViperEngineHolder {
     @Volatile
     private var hybridPlayer: HybridAudioPlayer? = null
 
-    @Volatile
-    private var iqooLightController: IqooDynamicLightController? = null
-
     fun getEngine(context: Context): ViperAudioEngine {
         return engine ?: synchronized(this) {
             engine ?: ViperAudioEngine(context.applicationContext).also { engine = it }
@@ -38,15 +35,6 @@ object ViperEngineHolder {
             player.attachContext(context)
         }
         return player
-    }
-
-    fun getIqooLightController(context: Context): IqooDynamicLightController {
-        return iqooLightController ?: synchronized(this) {
-            iqooLightController ?: IqooDynamicLightController(context.applicationContext).also {
-                it.probeHardware()
-                iqooLightController = it
-            }
-        }
     }
 }
 
@@ -83,7 +71,6 @@ class ViperDspService : Service() {
         val engine = ViperEngineHolder.getEngine(applicationContext)
         when (intent?.action) {
             ACTION_STOP -> {
-                ViperEngineHolder.getIqooLightController(applicationContext).cancelBeatNotification()
                 ViperEngineHolder.getHybridPlayer(applicationContext).stop()
                 engine.releaseEffects()
                 engine.updateForegroundServiceStatus(false)

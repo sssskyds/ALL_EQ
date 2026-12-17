@@ -592,28 +592,27 @@ class HybridAudioPlayer(context: Context? = null) {
                         var padRight = 0.0
                         for (n in chord.indices) {
                             val freq = chord[n]
-                            val detune = if (n % 2 == 0) 1.0018 else 0.9982
-                            padLeft += sin(2.0 * PI * freq * t) + 0.22 * sin(2.0 * PI * freq * 2.0 * t)
-                            padRight += sin(2.0 * PI * freq * detune * t) + 0.20 * sin(2.0 * PI * freq * 2.0 * detune * t)
+                            val detune = if (n % 2 == 0) 1.0038 else 0.9962
+                            val phaseR = (n + 1) * 1.15
+                            padLeft += sin(2.0 * PI * freq * t) + 0.24 * sin(2.0 * PI * freq * 2.0 * t)
+                            padRight += sin(2.0 * PI * freq * detune * t + phaseR) + 0.22 * sin(2.0 * PI * freq * 2.0 * detune * t + phaseR)
                         }
-                        padLeft = (padLeft / chord.size) * chordEnv * 0.20
-                        padRight = (padRight / chord.size) * chordEnv * 0.20
+                        padLeft = (padLeft / chord.size) * chordEnv * 0.21
+                        padRight = (padRight / chord.size) * chordEnv * 0.21
 
                         val stepIdx = ((t / (beatDurationSec * 0.5)).toInt()) % arpNotes.size
                         val arpFreq = arpNotes[stepIdx]
                         val arpEnv = exp(-eighthPhase * 7.5)
-                        val shimmerL = (
-                            sin(2.0 * PI * arpFreq * t) * 0.072 +
-                                sin(2.0 * PI * arpFreq * 2.0 * t) * 0.042 +
-                                sin(2.0 * PI * 6400.0 * t) * exp(-eighthPhase * 18.0) * 0.022 +
-                                sin(2.0 * PI * 12400.0 * t) * exp(-eighthPhase * 24.0) * 0.016
+                        val panL = if (stepIdx % 2 == 0) 1.0 else 0.28
+                        val panR = if (stepIdx % 2 == 0) 0.28 else 1.0
+                        val arpCore = (
+                            sin(2.0 * PI * arpFreq * t) * 0.085 +
+                                sin(2.0 * PI * arpFreq * 2.0 * t) * 0.048 +
+                                sin(2.0 * PI * 6800.0 * t) * exp(-eighthPhase * 18.0) * 0.025 +
+                                sin(2.0 * PI * 12800.0 * t) * exp(-eighthPhase * 24.0) * 0.018
                             ) * arpEnv
-                        val shimmerR = (
-                            sin(2.0 * PI * arpFreq * 1.003 * t) * 0.072 +
-                                sin(2.0 * PI * arpFreq * 2.004 * t) * 0.042 +
-                                sin(2.0 * PI * 7200.0 * t) * exp(-eighthPhase * 18.0) * 0.022 +
-                                sin(2.0 * PI * 14200.0 * t) * exp(-eighthPhase * 24.0) * 0.016
-                            ) * arpEnv
+                        val shimmerL = arpCore * panL
+                        val shimmerR = arpCore * panR
 
                         workFloatBuf[i * 2] = ((kick + subBass + padLeft + shimmerL).toFloat() * duck).coerceIn(-0.92f, 0.92f)
                         workFloatBuf[i * 2 + 1] = ((kick + subBass + padRight + shimmerR).toFloat() * duck).coerceIn(-0.92f, 0.92f)

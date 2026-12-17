@@ -170,23 +170,6 @@ enum class PresetCategory(val label: String) {
     CUSTOM("Custom")
 }
 
-enum class HaloPatternMode(val label: String, val description: String) {
-    MONSTER_PULSE("Monster Pulse", "Bass-reactive breathing halo ring"),
-    SPECTRUM_COMET("Spectrum Comet", "Orbiting RGB comet trails driven by beat"),
-    CYBER_WAVE("Cyber Wave", "Smooth frequency wave wrapping all LED zones"),
-    DUAL_SPLIT("Bass / Treble Split", "Amber low-end vs Cyan highs split halo"),
-    FLUID_RAINBOW("Fluid Rainbow", "High-energy motorsport spectrum cycle"),
-    BEAT_STROBE("Beat Strobe", "Sharp transient flashes on kick & snare hits")
-}
-
-enum class HaloPalette(val label: String, val colorsArgb: List<Long>) {
-    IQOO_MOTORSPORT("iQOO Motorsport", listOf(0xFF2979FF, 0xFFFF1744, 0xFFFFFFFF, 0xFF00E5FF)),
-    VIPER_EMERALD("ViPER Emerald", listOf(0xFF00E676, 0xFF69F0AE, 0xFF00BFA5, 0xFFFFB300)),
-    CYBER_CYAN("Cyber Neon", listOf(0xFF00E5FF, 0xFF7C4DFF, 0xFFFF2E93, 0xFF00E676)),
-    VACUUM_AMBER("Tube Amber", listOf(0xFFFFB300, 0xFFFF6D00, 0xFFFF3D00, 0xFFFFEA00)),
-    AURORA_RGB("Aurora RGB", listOf(0xFF00E676, 0xFF2979FF, 0xFFD500F9, 0xFFFF2E93))
-}
-
 enum class HiResAudioQuality(
     val label: String,
     val shortLabel: String,
@@ -197,37 +180,6 @@ enum class HiResAudioQuality(
     HIRES_96K_32F("96 kHz • 32-bit Float Hi-Res", "96k / 32F", 96_000, "6.14 Mbps"),
     ULTRA_192K_32F("192 kHz • 32-bit Float Master", "192k / 32F", 192_000, "12.29 Mbps")
 }
-
-data class HaloRgbConfig(
-    val enabled: Boolean = true,
-    val notificationBeatMode: Boolean = true,
-    val beatTriggerThresholdPct: Int = 58,
-    val beatCooldownMs: Int = 1100,
-    val hardwareDynamicLightSync: Boolean = false,
-    val patternMode: HaloPatternMode = HaloPatternMode.MONSTER_PULSE,
-    val palette: HaloPalette = HaloPalette.IQOO_MOTORSPORT,
-    val sensitivity: Int = 72,
-    val brightness: Int = 88,
-    val decaySpeed: Int = 65,
-    val useSystemVisualizer: Boolean = false
-)
-
-data class HaloRgbTelemetry(
-    val isIqooOrVivoDevice: Boolean = false,
-    val deviceModel: String = "",
-    val vivoLightServiceDetected: Boolean = false,
-    val hardwareSyncActive: Boolean = false,
-    val notificationChannelReady: Boolean = false,
-    val beatPulseCount: Int = 0,
-    val lastPulseTimestampMs: Long = 0L,
-    val hardwareStatusText: String = "iQOO App Notification Beat Trigger ready",
-    val activeRgbHex: Long = 0xFF00E676,
-    val bassEnergy: Float = 0f,
-    val midEnergy: Float = 0f,
-    val trebleEnergy: Float = 0f,
-    val beatIntensity: Float = 0f,
-    val systemVisualizerAttached: Boolean = false
-)
 
 data class MbcBandConfig(
     val label: String,
@@ -314,6 +266,12 @@ data class SoundPreset(
     val outputGainDb: Float = 0f,
     val reverbEnabled: Boolean = false,
     val reverbSpace: ReverbSpace = ReverbSpace.NONE,
+    val presetIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val bassIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val clarityIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val surroundIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val reverbIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val masterGateIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val isCustom: Boolean = false,
     val eqMode: EqMode = EqMode.FIR_10
 )
@@ -438,8 +396,13 @@ data class EngineDiagnostics(
     val mbcAvailable: Boolean = false,
     val bassBoostAvailable: Boolean = false,
     val virtualizerAvailable: Boolean = false,
+    val virtualizerStrengthSupported: Boolean = false,
+    val spatialHalActive: Boolean = false,
+    val dpPseudoStereoActive: Boolean = false,
     val loudnessAvailable: Boolean = false,
     val reverbAvailable: Boolean = false,
+    val reverbHalActive: Boolean = false,
+    val localPcmActive: Boolean = false,
     val foregroundServiceRunning: Boolean = false,
     val activeExternalApp: String? = null,
     val hasControl: Boolean = true,

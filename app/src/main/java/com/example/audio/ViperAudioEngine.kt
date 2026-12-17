@@ -15,7 +15,6 @@ import android.media.audiofx.Equalizer
 import android.media.audiofx.LoudnessEnhancer
 import android.media.audiofx.PresetReverb
 import android.media.audiofx.Virtualizer
-import android.media.audiofx.Visualizer
 import android.os.Build
 import android.os.Process
 import androidx.core.content.ContextCompat
@@ -74,9 +73,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 20000f
             }
         }
-        private val ANALYSIS_FREQS_32 = DoubleArray(32) { i ->
-            25.0 * (800.0).pow(i / 31.0)
-        }
         private val MEDIA_AUDIO_ATTRS: AudioAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
@@ -94,7 +90,8 @@ class ViperAudioEngine(private val appContext: Context) {
 
     private var dynamicsProcessing: DynamicsProcessing? = null
     private var dpStagesInitialized = false
-    private val lastSentEq31 = FloatArray(FIXED_HW_FREQS_31.size) { Float.NaN }
+    private val lastSentEq31L = FloatArray(FIXED_HW_FREQS_31.size) { Float.NaN }
+    private val lastSentEq31R = FloatArray(FIXED_HW_FREQS_31.size) { Float.NaN }
     private var lastSentMasterEnabled: Boolean? = null
 
     private var legacyEqualizer: Equalizer? = null
@@ -102,7 +99,6 @@ class ViperAudioEngine(private val appContext: Context) {
     private var virtualizer: Virtualizer? = null
     private var loudnessEnhancer: LoudnessEnhancer? = null
     private var presetReverb: PresetReverb? = null
-    private var systemVisualizer: Visualizer? = null
 
     private var currentSessionId: Int = -1
     private val latestConfigRef = AtomicReference(DspConfig())
@@ -111,17 +107,14 @@ class ViperAudioEngine(private val appContext: Context) {
     private val pendingParamApply = AtomicBoolean(false)
     private val lastApplyTimeMs = AtomicLong(0L)
     private val lastControlReclaimMs = AtomicLong(0L)
-    private var lastAppliedGlobalMix: Boolean = true
+    @Volatile private var lastAppliedGlobalMix: Boolean = true
 
     // Guarded exclusively on audioFxExecutor
     private val activeExternalSessions = LinkedHashMap<Int, String>()
     @Volatile private var localPcmBusActive: Boolean = false
     private var isReceiversRegistered = false
-    @Volatile private var wantSystemVisualizer = false
-    private var prevSysBass = 0f
 
     var onExternalAppOpened: ((packageName: String) -> Unit)? = null
-    var onSystemAudioFrame: ((AudioFrameAnalysis) -> Unit)? = null
 
     private val _diagnostics = MutableStateFlow(EngineDiagnostics())
     val diagnostics: StateFlow<EngineDiagnostics> = _diagnostics.asStateFlow()
@@ -210,31 +203,16 @@ class ViperAudioEngine(private val appContext: Context) {
             }
             _diagnostics.value = _diagnostics.value.copy(
                 isAttached = true,
+                hasControl = true,
+                localPcmActive = true,
                 attachedSessionId = sessionId,
                 sessionLabel = "32-bit Hi-Res PCM Bus #$sessionId",
                 activeEngineType = "Native 32-bit Float DSP ($bitrateLabel)",
-                statusMessage = "Direct 32-bit Float DSP active — single-path zero double-processing"
+                statusMessage = "Direct 32-bit Float DSP active — full Spatial, Reverb & Modulation live"
             )
         } else {
+            _diagnostics.value = _diagnostics.value.copy(localPcmActive = false)
             scheduleAttachToBestSession(forceReclaim = true)
-        }
-    }
-
-    fun setSystemVisualizerEnabled(enabled: Boolean, onResult: (Boolean) -> Unit = {}) {
-        wantSystemVisualizer = enabled
-        if (audioFxExecutor.isShutdown) {
-            onResult(false)
-            return
-        }
-        audioFxExecutor.execute {
-            if (!enabled) {
-                releaseSystemVisualizer()
-                onResult(false)
-            } else {
-                val sid = currentSessionId.takeIf { it >= 0 } ?: 0
-                val attached = attachSystemVisualizer(sid)
-                onResult(attached)
-            }
         }
     }
 
@@ -436,7 +414,8 @@ class ViperAudioEngine(private val appContext: Context) {
                 val dp = DynamicsProcessing(AUDIO_EFFECT_PRIORITY, sessionId, builder.build())
                 dynamicsProcessing = dp
                 dpStagesInitialized = false
-                lastSentEq31.fill(Float.NaN)
+                lastSentEq31L.fill(Float.NaN)
+                lastSentEq31R.fill(Float.NaN)
                 lastSentMasterEnabled = null
                 dpReady = true
                 mbcReady = true
@@ -471,10 +450,6 @@ class ViperAudioEngine(private val appContext: Context) {
             true
         }.getOrDefault(false)
 
-        if (wantSystemVisualizer) {
-            attachSystemVisualizer(sessionId)
-        }
-
         val engineLabel = when {
             dpReady -> "Live 31B DP + 5B MBC (Priority $AUDIO_EFFECT_PRIORITY)"
             eqReady -> "Hardware Equalizer (${legacyEqualizer?.numberOfBands ?: 5}-Band)"
@@ -507,97 +482,6 @@ class ViperAudioEngine(private val appContext: Context) {
         applyAllParametersOnFxThread(allowControlReclaim = false)
     }
 
-    private fun attachSystemVisualizer(sessionId: Int): Boolean {
-        releaseSystemVisualizer()
-        if (sessionId < 0) return false
-        return runCatching {
-            val vis = Visualizer(sessionId)
-            val range = Visualizer.getCaptureSizeRange()
-            vis.captureSize = 512.coerceIn(range[0], range[1])
-            val safeCaptureRate = minOf(Visualizer.getMaxCaptureRate() / 4, 20000).coerceAtLeast(5000)
-            vis.setDataCaptureListener(
-                object : Visualizer.OnDataCaptureListener {
-                    override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) = Unit
-                    override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
-                        if (fft != null && fft.size >= 64) {
-                            processSystemFft(fft, samplingRate)
-                        }
-                    }
-                },
-                safeCaptureRate,
-                false,
-                true
-            )
-            vis.enabled = true
-            systemVisualizer = vis
-            true
-        }.getOrDefault(false)
-    }
-
-    private fun processSystemFft(fft: ByteArray, samplingRateMilliHz: Int) {
-        val bins = fft.size / 2
-        // Android Visualizer passes samplingRate in milliHz (e.g. 48000000 = 48 kHz)
-        val sampleRateHz = if (samplingRateMilliHz > 200_000) {
-            (samplingRateMilliHz / 1000.0).coerceIn(8000.0, 192000.0)
-        } else {
-            samplingRateMilliHz.toDouble().coerceIn(8000.0, 192000.0)
-        }
-        val binHz = sampleRateHz / fft.size.toDouble()
-
-        val spectrum = FloatArray(32)
-        var bassSum = 0f
-        var midSum = 0f
-        var trebleSum = 0f
-
-        for (i in 0 until 32) {
-            val fLow = if (i == 0) 20.0 else sqrt(ANALYSIS_FREQS_32[i - 1] * ANALYSIS_FREQS_32[i])
-            val fHigh = if (i == 31) sampleRateHz * 0.48 else sqrt(ANALYSIS_FREQS_32[i] * ANALYSIS_FREQS_32[i + 1])
-            val startBin = (fLow / binHz).toInt().coerceIn(1, bins - 2)
-            val endBin = (fHigh / binHz).toInt().coerceIn(startBin + 1, bins - 1)
-
-            var magSum = 0f
-            var count = 0
-            for (b in startBin until endBin) {
-                val re = fft[b * 2].toFloat()
-                val im = fft[b * 2 + 1].toFloat()
-                magSum += hypot(re, im)
-                count++
-            }
-            val avg = if (count > 0) magSum / count else 0f
-            val norm = (ln(1.0 + avg.toDouble()).toFloat() / 4.2f).coerceIn(0f, 1f)
-            spectrum[i] = norm
-            when {
-                i < 8 -> bassSum += norm
-                i < 20 -> midSum += norm
-                else -> trebleSum += norm
-            }
-        }
-
-        val bass = (bassSum / 8f).coerceIn(0f, 1f)
-        val mid = (midSum / 12f).coerceIn(0f, 1f)
-        val treble = (trebleSum / 12f).coerceIn(0f, 1f)
-        val beat = maxOf(((bass - prevSysBass) * 3.0f).coerceIn(0f, 1f), bass * 0.85f)
-        prevSysBass = prevSysBass * 0.7f + bass * 0.3f
-
-        onSystemAudioFrame?.invoke(
-            AudioFrameAnalysis(
-                spectrum32 = spectrum.toList(),
-                bassEnergy = bass,
-                midEnergy = mid,
-                trebleEnergy = treble,
-                beatIntensity = beat
-            )
-        )
-    }
-
-    private fun releaseSystemVisualizer() {
-        runCatching {
-            systemVisualizer?.enabled = false
-            systemVisualizer?.release()
-        }
-        systemVisualizer = null
-    }
-
     private fun bypassAllHalEffectsOnFxThread() {
         runCatching { dynamicsProcessing?.enabled = false }
         lastSentMasterEnabled = false
@@ -606,6 +490,11 @@ class ViperAudioEngine(private val appContext: Context) {
         runCatching { virtualizer?.enabled = false }
         runCatching { loudnessEnhancer?.enabled = false }
         runCatching { presetReverb?.enabled = false }
+    }
+
+    private fun decorrelationOffsetDb(freqHz: Int, index: Int, widthDb: Float): Float {
+        if (widthDb <= 0f || freqHz !in 250..12500) return 0f
+        return if ((index / 2) % 2 == 0) widthDb else -widthDb
     }
 
     private fun applyAllParametersOnFxThread(allowControlReclaim: Boolean) {
@@ -624,9 +513,29 @@ class ViperAudioEngine(private val appContext: Context) {
         }
         val avgPosBoostDb = posSum / effectiveGains31.size
 
-        // 1. DynamicsProcessing (Live Per-Band 31B Post-EQ + Live 5B MBC + Per-Channel Gain/Pan + Limiter)
-        // Fix Bug #1: inspect dp.hasControl() explicitly and expose in EngineDiagnostics
+        val ce = cfg.classicEnhancers
+        val surrMult = cfg.surroundIntensity.wetMultiplier
+        val anySpatialOn = active && (
+            cfg.virtualizerEnabled || cfg.vheEnabled || cfg.differentialSurroundEnabled ||
+                cfg.stereoImagerEnabled || ce.xWideEnabled || ce.bbeVivaEnabled
+            )
+        val combinedWidthPct = maxOf(
+            if (cfg.virtualizerEnabled) (cfg.stereoWidth * surrMult).roundToInt() else 0,
+            if (ce.xWideEnabled) (ce.xWideLevel * ce.xWideIntensity.wetMultiplier).roundToInt() else 0,
+            if (ce.bbeVivaEnabled) (ce.bbeVivaLevel * ce.bbeVivaIntensity.wetMultiplier).roundToInt() else 0,
+            if (cfg.vheEnabled) (cfg.vheQuality.level * 20 * surrMult).roundToInt() else 0,
+            if (cfg.stereoImagerEnabled) (((cfg.imagerMidWidth + cfg.imagerHighWidth) * 0.5f) * cfg.imagerIntensity.wetMultiplier).roundToInt() else 0,
+            if (cfg.differentialSurroundEnabled) (cfg.differentialDelayMs * 5 * cfg.differentialIntensity.wetMultiplier).roundToInt().coerceAtMost(100) else 0
+        ).coerceIn(0, 100)
+
+        // Zero-sum L/R complementary pseudo-stereo tilt (250 Hz .. 12.5 kHz) for external apps
+        val pseudoStereoDb = if (anySpatialOn && combinedWidthPct > 5) {
+            ((combinedWidthPct / 100f) * 3.0f).coerceIn(0f, 3.8f)
+        } else 0f
+
+        // 1. DynamicsProcessing (Live Per-Band 31B Post-EQ + Pseudo-Stereo + 5B MBC + Gain/Pan + Limiter)
         var dpHasControl = false
+        var dpPseudoActive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             var dp = dynamicsProcessing
             if (dp != null && active) {
@@ -645,21 +554,8 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            val legacyCtrl = legacyEqualizer?.let { runCatching { it.hasControl() }.getOrDefault(false) } ?: false
-            val effectiveCtrl = !active || dpHasControl || legacyCtrl
-            _diagnostics.value = _diagnostics.value.copy(
-                hasControl = effectiveCtrl,
-                statusMessage = when {
-                    !effectiveCtrl ->
-                        "OEM audio effect holds Session #$currentSessionId priority; use local player/Synth for direct 32F DSP"
-                    _diagnostics.value.statusMessage.startsWith("OEM audio effect holds") ->
-                        "Live non-root DSP active on ${_diagnostics.value.sessionLabel}"
-                    else -> _diagnostics.value.statusMessage
-                }
-            )
-
             dp = dynamicsProcessing
-            dp?.let { effect ->
+            dp?.takeIf { !active || dpHasControl }?.let { effect ->
                 val result = runCatching {
                     if (!active) {
                         if (lastSentMasterEnabled != false || effect.enabled) {
@@ -668,13 +564,19 @@ class ViperAudioEngine(private val appContext: Context) {
                         }
                     } else {
                         if (!dpStagesInitialized) {
-                            val initEq = DynamicsProcessing.Eq(true, true, FIXED_HW_FREQS_31.size)
+                            val initEqL = DynamicsProcessing.Eq(true, true, FIXED_HW_FREQS_31.size)
+                            val initEqR = DynamicsProcessing.Eq(true, true, FIXED_HW_FREQS_31.size)
                             for (i in FIXED_HW_FREQS_31.indices) {
-                                val g = effectiveGains31[i].coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
-                                initEq.setBand(i, DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], g))
-                                lastSentEq31[i] = g
+                                val off = decorrelationOffsetDb(FIXED_HW_FREQS_31[i], i, pseudoStereoDb)
+                                val gL = (effectiveGains31[i] + off).coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
+                                val gR = (effectiveGains31[i] - off).coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
+                                initEqL.setBand(i, DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], gL))
+                                initEqR.setBand(i, DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], gR))
+                                lastSentEq31L[i] = gL
+                                lastSentEq31R[i] = gR
                             }
-                            effect.setPostEqAllChannelsTo(initEq)
+                            effect.setPostEqByChannelIndex(0, initEqL)
+                            effect.setPostEqByChannelIndex(1, initEqR)
 
                             val initMbc = DynamicsProcessing.Mbc(true, true, 5)
                             for (i in 0 until 5) {
@@ -686,6 +588,7 @@ class ViperAudioEngine(private val appContext: Context) {
                             effect.enabled = true
                             dpStagesInitialized = true
                             lastSentMasterEnabled = true
+                            dpPseudoActive = pseudoStereoDb > 0.2f
                         } else {
                             if (!effect.enabled || lastSentMasterEnabled != true) {
                                 effect.enabled = true
@@ -693,14 +596,24 @@ class ViperAudioEngine(private val appContext: Context) {
                             }
 
                             for (i in FIXED_HW_FREQS_31.indices) {
-                                val g = effectiveGains31[i].coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
-                                val prev = lastSentEq31[i]
-                                if (prev.isNaN() || abs(g - prev) >= 0.05f) {
-                                    effect.setPostEqBandAllChannelsTo(
+                                val off = decorrelationOffsetDb(FIXED_HW_FREQS_31[i], i, pseudoStereoDb)
+                                val gL = (effectiveGains31[i] + off).coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
+                                val gR = (effectiveGains31[i] - off).coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
+                                if (lastSentEq31L[i].isNaN() || abs(gL - lastSentEq31L[i]) >= 0.05f) {
+                                    effect.setPostEqBandByChannelIndex(
+                                        0,
                                         i,
-                                        DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], g)
+                                        DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], gL)
                                     )
-                                    lastSentEq31[i] = g
+                                    lastSentEq31L[i] = gL
+                                }
+                                if (lastSentEq31R[i].isNaN() || abs(gR - lastSentEq31R[i]) >= 0.05f) {
+                                    effect.setPostEqBandByChannelIndex(
+                                        1,
+                                        i,
+                                        DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], gR)
+                                    )
+                                    lastSentEq31R[i] = gR
                                 }
                             }
 
@@ -710,23 +623,23 @@ class ViperAudioEngine(private val appContext: Context) {
 
                             applyChannelGainsAndPan(effect, cfg, avgPosBoostDb)
                             effect.setLimiterAllChannelsTo(buildLimiter(cfg))
+                            dpPseudoActive = pseudoStereoDb > 0.2f
                         }
                     }
                 }
                 if (result.isFailure && active) {
                     dpStagesInitialized = false
-                    lastSentEq31.fill(Float.NaN)
+                    lastSentEq31L.fill(Float.NaN)
+                    lastSentEq31R.fill(Float.NaN)
                 }
             }
-        } else {
-            val legacyCtrl = legacyEqualizer?.let { runCatching { it.hasControl() }.getOrDefault(false) } ?: false
-            _diagnostics.value = _diagnostics.value.copy(hasControl = !active || legacyCtrl)
         }
 
         // 2. Fallback Legacy Hardware Equalizer (API 24-27 or when DynamicsProcessing lacks control)
         if (!dpHasControl && active && legacyEqualizer == null && currentSessionId >= 0) {
             runCatching { legacyEqualizer = Equalizer(AUDIO_EFFECT_PRIORITY, currentSessionId) }
         }
+        val legacyCtrl = legacyEqualizer?.let { runCatching { it.hasControl() }.getOrDefault(false) } ?: false
         legacyEqualizer?.let { eq ->
             runCatching {
                 val useLegacyEq = active && !dpHasControl
@@ -786,22 +699,33 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 4. Hardware Virtualizer (Field Surround + X-Wide + BBE ViVA + VHE + 3-Band Imager + Haas cue)
+        // 4. Hardware Virtualizer (with real hasControl(), forceVirtualizationMode, and return code verification)
+        var virtActiveOk = false
+        var virtStrengthOk = false
         virtualizer?.let { virt ->
             runCatching {
-                val surrMult = cfg.surroundIntensity.wetMultiplier
-                val baseWidth = if (cfg.virtualizerEnabled) (cfg.stereoWidth * surrMult).roundToInt() else 0
-                val xWide = if (cfg.classicEnhancers.xWideEnabled) (cfg.classicEnhancers.xWideLevel * cfg.classicEnhancers.xWideIntensity.wetMultiplier).roundToInt() else 0
-                val viva = if (cfg.classicEnhancers.bbeVivaEnabled) (cfg.classicEnhancers.bbeVivaLevel * cfg.classicEnhancers.bbeVivaIntensity.wetMultiplier).roundToInt() else 0
-                val vhe = if (cfg.vheEnabled) (cfg.vheQuality.level * 20 * surrMult).roundToInt() else 0
-                val imager = if (cfg.stereoImagerEnabled) (((cfg.imagerMidWidth + cfg.imagerHighWidth) * 0.5f) * cfg.imagerIntensity.wetMultiplier).roundToInt() else 0
-                val haas = if (cfg.differentialSurroundEnabled) (cfg.differentialDelayMs * 4 * cfg.differentialIntensity.wetMultiplier).roundToInt().coerceAtMost(95) else 0
-                val combinedWidth = maxOf(baseWidth, xWide, viva, vhe, imager, haas).coerceIn(0, 100)
-                val enableVirt = active && combinedWidth > 1
-                virt.enabled = enableVirt
-                if (enableVirt && virt.strengthSupported) {
+                @Suppress("DEPRECATION")
+                virtStrengthOk = virt.strengthSupported
+                val enableVirt = active && anySpatialOn && combinedWidthPct > 1 && virt.hasControl()
+                val enableRc = virt.setEnabled(enableVirt)
+                if (enableVirt && enableRc == AudioEffect.SUCCESS) {
+                    val mode = when (_detectedRoute.value) {
+                        OutputRoute.HEADSET, OutputRoute.BLUETOOTH -> {
+                            @Suppress("DEPRECATION")
+                            Virtualizer.VIRTUALIZATION_MODE_BINAURAL
+                        }
+                        else -> {
+                            @Suppress("DEPRECATION")
+                            Virtualizer.VIRTUALIZATION_MODE_AUTO
+                        }
+                    }
                     @Suppress("DEPRECATION")
-                    virt.setStrength((combinedWidth * 10).coerceIn(0, 1000).toShort())
+                    runCatching { virt.forceVirtualizationMode(mode) }
+                    val strengthRc = if (virtStrengthOk) {
+                        @Suppress("DEPRECATION")
+                        virt.setStrength((combinedWidthPct * 10).coerceIn(0, 1000).toShort())
+                    } else AudioEffect.SUCCESS
+                    virtActiveOk = (strengthRc == AudioEffect.SUCCESS)
                 }
             }
         }
@@ -824,16 +748,33 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 6. Hardware PresetReverb
+        // 6. Hardware PresetReverb (with real hasControl() and return code verification)
+        var revActiveOk = false
         presetReverb?.let { rev ->
             runCatching {
-                val enableRev = active && cfg.reverbEnabled && cfg.reverbSpace != ReverbSpace.NONE && cfg.reverbWetSignal > 0
-                rev.enabled = enableRev
-                if (enableRev) {
+                val enableRev = active && cfg.reverbEnabled && cfg.reverbSpace != ReverbSpace.NONE && cfg.reverbWetSignal > 0 && rev.hasControl()
+                val rc = rev.setEnabled(enableRev)
+                if (enableRev && rc == AudioEffect.SUCCESS) {
                     rev.preset = cfg.reverbSpace.presetCode
+                    revActiveOk = true
                 }
             }
         }
+
+        val effectiveCtrl = !active || dpHasControl || legacyCtrl
+        _diagnostics.value = _diagnostics.value.copy(
+            hasControl = effectiveCtrl,
+            virtualizerStrengthSupported = virtStrengthOk,
+            spatialHalActive = virtActiveOk || dpPseudoActive,
+            dpPseudoStereoActive = dpPseudoActive,
+            reverbHalActive = revActiveOk,
+            statusMessage = when {
+                !effectiveCtrl ->
+                    "OEM audio effect holds Session #$currentSessionId priority; use local player/Synth for direct 32F DSP"
+                else ->
+                    "Live non-root DSP active on ${_diagnostics.value.sessionLabel}"
+            }
+        )
     }
 
     private fun buildMbcBand(cfg: DspConfig, index: Int): DynamicsProcessing.MbcBand {
@@ -1132,11 +1073,11 @@ class ViperAudioEngine(private val appContext: Context) {
     private fun configCureRoll(cfg: DspConfig): Float = cfg.cureTechLevel.hfRollDb
 
     private fun releaseEffectsOnFxThread() {
-        releaseSystemVisualizer()
         runCatching { dynamicsProcessing?.release() }
         dynamicsProcessing = null
         dpStagesInitialized = false
-        lastSentEq31.fill(Float.NaN)
+        lastSentEq31L.fill(Float.NaN)
+        lastSentEq31R.fill(Float.NaN)
         lastSentMasterEnabled = null
         runCatching { legacyEqualizer?.release() }
         legacyEqualizer = null

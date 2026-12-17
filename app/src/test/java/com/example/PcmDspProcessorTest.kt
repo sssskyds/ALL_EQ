@@ -997,8 +997,18 @@ class PcmDspProcessorTest {
             silenceAfterSwitch, 2048, sr,
             baseDryConfig().copy(convolverEnabled = true, selectedConvolverId = "custom_delta")
         )
-        val leakedPeak = silenceAfterSwitch.maxOfOrNull { abs(it) } ?: 0f
-        assertTrue("Expected zero leaked FDL tail after impulse switch (leakedPeak=$leakedPeak)", leakedPeak < 1e-5f)
+        // Preserve continuous DC-blocker state across IR switches, so exclude its slow 0.9993^n
+        // decay by checking frame-to-frame AC deltas across [1..2047] (leaked 600 Hz tail would be ~0.015f).
+        val leakedAcStep = (1 until 2048).maxOf { frame ->
+            maxOf(
+                abs(silenceAfterSwitch[frame * 2] - silenceAfterSwitch[(frame - 1) * 2]),
+                abs(silenceAfterSwitch[frame * 2 + 1] - silenceAfterSwitch[(frame - 1) * 2 + 1])
+            )
+        }
+        assertTrue(
+            "Expected zero leaked FDL tail after impulse switch (leakedAcStep=$leakedAcStep)",
+            leakedAcStep < 1e-4f
+        )
 
         // Verify ViPER-DDC .vdc SOS biquad magnitude evaluation (+6.02 dB flat gain section)
         val vdcText = """
@@ -1008,5 +1018,94 @@ class PcmDspProcessorTest {
         val curve = FileImportHelper.parseVdcTo10BandCurve(vdcText)
         assertEquals(10, curve.size)
         assertTrue("Expected ~+6.02 dB across bands, got ${curve[4]}", curve[4] in 5.8f..6.2f)
+    }
+
+    @Test
+    fun vheWorksIndependentlyAndCoexistsWithFieldSurroundAndThreeBandImager() {
+        val sr = 48_000
+        val frames = 4096
+
+        val baseWithImager = baseDryConfig().copy(
+            virtualizerEnabled = true,
+            stereoWidth = 70,
+            surroundIntensity = EffectIntensity.MODERATE,
+            stereoImagerEnabled = true,
+            imagerLowWidth = 40,
+            imagerMidWidth = 65,
+            imagerHighWidth = 75,
+            imagerIntensity = EffectIntensity.MODERATE
+        )
+
+        // Turning ON VHE+ with Field Surround + 3-Band Imager already active must measurably change side energy
+        val withoutVhe = generateDecorrelatedStereo(sr, frames, amp = 0.14f)
+        PcmDspProcessor().processStereoFloat(withoutVhe, frames, sr, baseWithImager.copy(vheEnabled = false))
+        val sideWithoutVhe = rmsMidSide(withoutVhe, startFrame = 1024).second
+
+        val withVhe = generateDecorrelatedStereo(sr, frames, amp = 0.14f)
+        PcmDspProcessor().processStereoFloat(
+            withVhe, frames, sr,
+            baseWithImager.copy(vheEnabled = true, vheQuality = com.example.model.VheQuality.LEVEL_4)
+        )
+        assertCleanOutput(withVhe, "VHE+ + Field Surround + Imager")
+        val sideWithVhe = rmsMidSide(withVhe, startFrame = 1024).second
+
+        assertTrue(
+            "Expected VHE+ to remain audible alongside Field Surround & 3-Band Imager (with=$sideWithVhe vs without=$sideWithoutVhe)",
+            abs(sideWithVhe - sideWithoutVhe) > 0.005f
+        )
+
+        // Field Surround must not be disabled when 3-Band Imager is enabled
+        val imagerOnly = generateDecorrelatedStereo(sr, frames, amp = 0.14f)
+        PcmDspProcessor().processStereoFloat(imagerOnly, frames, sr, baseWithImager.copy(virtualizerEnabled = false))
+        assertTrue(
+            "Field Surround should add width even when 3-Band Imager is ON",
+            sideWithoutVhe > rmsMidSide(imagerOnly, startFrame = 1024).second * 1.15f
+        )
+    }
+
+    @Test
+    fun reverbSpacesProduceDistinctTailsAndFourStagePhaserRemainsStable() {
+        val sr = 48_000
+        val burstFrames = 1024
+        val totalFrames = 16_384
+
+        val smallHall = generateBurstFollowedBySilence(500.0, sr, burstFrames, totalFrames, amp = 0.35f)
+        PcmDspProcessor().processStereoFloat(
+            smallHall, totalFrames, sr,
+            baseDryConfig().copy(reverbEnabled = true, reverbSpace = ReverbSpace.SMALL_ROOM, reverbRoomSize = 50, reverbWetSignal = 55)
+        )
+        val largeHall = generateBurstFollowedBySilence(500.0, sr, burstFrames, totalFrames, amp = 0.35f)
+        PcmDspProcessor().processStereoFloat(
+            largeHall, totalFrames, sr,
+            baseDryConfig().copy(reverbEnabled = true, reverbSpace = ReverbSpace.LARGE_HALL, reverbRoomSize = 50, reverbWetSignal = 55)
+        )
+        assertCleanOutput(smallHall, "SMALL_ROOM")
+        assertCleanOutput(largeHall, "LARGE_HALL")
+        val smallTail = rmsChannel(smallHall, 0, startFrame = 8192, endFrame = totalFrames)
+        val largeTail = rmsChannel(largeHall, 0, startFrame = 8192, endFrame = totalFrames)
+        assertTrue("Expected LARGE_HALL tail ($largeTail) > SMALL_ROOM tail ($smallTail)", largeTail > smallTail * 2.0f)
+
+        // 4-stage feedback phaser + resonant flanger stability at EXTREME depth
+        for (fx in listOf(ModulationEffect.PHASE_SHIFT, ModulationEffect.INVERT_PHASE_SHIFT, ModulationEffect.FLANGE, ModulationEffect.INVERT_FLANGE)) {
+            val buf = generateStereoSine(600.0, sr, 8192, ampL = 0.30f)
+            PcmDspProcessor().processStereoFloat(
+                buf, 8192, sr,
+                baseDryConfig().copy(modulationEffect = fx, modulationDepth = 100, modulationRate = 80, modulationIntensity = EffectIntensity.EXTREME)
+            )
+            assertCleanOutput(buf, "Modulation $fx EXTREME")
+        }
+    }
+
+    @Test
+    fun switchingConvolverPreservesDcBlockerAndDoesNotClickOnSilentDc() {
+        val dsp = PcmDspProcessor()
+        val sr = 48_000
+        val dcTone = FloatArray(1024 * 2) { 0.08f } // Constant small DC offset
+        val cfg = baseDryConfig().copy(convolverEnabled = false)
+        dsp.processStereoFloat(dcTone, 1024, sr, cfg)
+        val afterToggle = FloatArray(1024 * 2) { 0.08f }
+        dsp.processStereoFloat(afterToggle, 1024, sr, cfg.copy(convolverEnabled = true))
+        val jump = abs(afterToggle[0] - dcTone[dcTone.lastIndex])
+        assertTrue("Convolver toggle should not reset DC blocker and jump (jump=$jump)", jump < 0.03f)
     }
 }

@@ -20,9 +20,6 @@ import com.example.model.DynamicSystemDevice
 import com.example.model.EffectIntensity
 import com.example.model.EqMode
 import com.example.model.FetCompressorConfig
-import com.example.model.HaloPalette
-import com.example.model.HaloPatternMode
-import com.example.model.HaloRgbConfig
 import com.example.model.HiResAudioQuality
 import com.example.model.MbcBandConfig
 import com.example.model.ModulationEffect
@@ -46,8 +43,7 @@ data class StoredDspState(
     val customPresets: List<SoundPreset>,
     val customDdcProfiles: List<DdcProfile>,
     val customConvolvers: List<ConvolverPreset>,
-    val perAppRules: List<PerAppProfileRule>,
-    val haloRgbConfig: HaloRgbConfig
+    val perAppRules: List<PerAppProfileRule>
 )
 
 class DspRepository(private val context: Context) {
@@ -57,7 +53,6 @@ class DspRepository(private val context: Context) {
         private val KEY_CUSTOM_DDCS = stringPreferencesKey("custom_ddcs_json")
         private val KEY_CUSTOM_CONVOLVERS = stringPreferencesKey("custom_convolvers_json")
         private val KEY_PER_APP_RULES = stringPreferencesKey("per_app_rules_json")
-        private val KEY_HALO_RGB = stringPreferencesKey("halo_rgb_config_json")
         private fun routeKey(route: OutputRoute) = stringPreferencesKey("route_cfg_v2_${route.name}")
     }
 
@@ -69,14 +64,12 @@ class DspRepository(private val context: Context) {
         val customDdcs = prefs[KEY_CUSTOM_DDCS]?.let(::parseDdcs).orEmpty()
         val customConvolvers = prefs[KEY_CUSTOM_CONVOLVERS]?.let(::parseConvolvers).orEmpty()
         val rules = prefs[KEY_PER_APP_RULES]?.let(::parsePerAppRules) ?: PresetCatalog.defaultPerAppRules
-        val halo = prefs[KEY_HALO_RGB]?.let(::parseHaloConfig) ?: HaloRgbConfig()
         StoredDspState(
             routeConfigs = configs,
             customPresets = customPresets,
             customDdcProfiles = customDdcs,
             customConvolvers = customConvolvers,
-            perAppRules = rules,
-            haloRgbConfig = halo
+            perAppRules = rules
         )
     }
 
@@ -98,10 +91,6 @@ class DspRepository(private val context: Context) {
 
     suspend fun savePerAppRules(rules: List<PerAppProfileRule>) {
         context.dspDataStore.edit { it[KEY_PER_APP_RULES] = serializePerAppRules(rules) }
-    }
-
-    suspend fun saveHaloRgbConfig(config: HaloRgbConfig) {
-        context.dspDataStore.edit { it[KEY_HALO_RGB] = serializeHaloConfig(config) }
     }
 
     private fun defaultConfigForRoute(route: OutputRoute): DspConfig = when (route) {
@@ -426,11 +415,20 @@ class DspRepository(private val context: Context) {
                 put("virtualizerEnabled", p.virtualizerEnabled); put("stereoWidth", p.stereoWidth); put("clarityBoost", p.clarityBoost)
                 put("loudnessEnabled", p.loudnessEnabled); put("outputGainDb", p.outputGainDb.toDouble())
                 put("reverbEnabled", p.reverbEnabled); put("reverbSpace", p.reverbSpace.name)
+                put("presetIntensity", p.presetIntensity.name)
+                put("bassIntensity", p.bassIntensity.name)
+                put("clarityIntensity", p.clarityIntensity.name)
+                put("surroundIntensity", p.surroundIntensity.name)
+                put("reverbIntensity", p.reverbIntensity.name)
+                put("masterGateIntensity", p.masterGateIntensity.name)
             })
         }
     }.toString()
 
     private fun parsePresets(json: String): List<SoundPreset> = runCatching {
+        fun optIntMode(obj: JSONObject, key: String): EffectIntensity =
+            runCatching { EffectIntensity.valueOf(obj.optString(key)) }.getOrDefault(EffectIntensity.MODERATE)
+
         val arr = JSONArray(json)
         (0 until arr.length()).mapNotNull { i ->
             runCatching {
@@ -461,6 +459,12 @@ class DspRepository(private val context: Context) {
                     outputGainDb = o.optDouble("outputGainDb", 0.0).toFloat(),
                     reverbEnabled = o.optBoolean("reverbEnabled"),
                     reverbSpace = runCatching { ReverbSpace.valueOf(o.optString("reverbSpace")) }.getOrDefault(ReverbSpace.NONE),
+                    presetIntensity = optIntMode(o, "presetIntensity"),
+                    bassIntensity = optIntMode(o, "bassIntensity"),
+                    clarityIntensity = optIntMode(o, "clarityIntensity"),
+                    surroundIntensity = optIntMode(o, "surroundIntensity"),
+                    reverbIntensity = optIntMode(o, "reverbIntensity"),
+                    masterGateIntensity = optIntMode(o, "masterGateIntensity"),
                     isCustom = true
                 )
             }.getOrNull()
@@ -527,30 +531,4 @@ class DspRepository(private val context: Context) {
             }.getOrNull()
         }
     }.getOrDefault(PresetCatalog.defaultPerAppRules)
-
-    private fun serializeHaloConfig(c: HaloRgbConfig): String = JSONObject().apply {
-        put("en", c.enabled); put("notif", c.notificationBeatMode)
-        put("bth", c.beatTriggerThresholdPct); put("bcd", c.beatCooldownMs)
-        put("hw", c.hardwareDynamicLightSync)
-        put("mode", c.patternMode.name); put("pal", c.palette.name)
-        put("sens", c.sensitivity); put("br", c.brightness)
-        put("dec", c.decaySpeed); put("sys", c.useSystemVisualizer)
-    }.toString()
-
-    private fun parseHaloConfig(json: String): HaloRgbConfig = runCatching {
-        val o = JSONObject(json)
-        HaloRgbConfig(
-            enabled = o.optBoolean("en", true),
-            notificationBeatMode = o.optBoolean("notif", true),
-            beatTriggerThresholdPct = o.optInt("bth", 58),
-            beatCooldownMs = o.optInt("bcd", 1100),
-            hardwareDynamicLightSync = o.optBoolean("hw", false),
-            patternMode = runCatching { HaloPatternMode.valueOf(o.optString("mode")) }.getOrDefault(HaloPatternMode.MONSTER_PULSE),
-            palette = runCatching { HaloPalette.valueOf(o.optString("pal")) }.getOrDefault(HaloPalette.IQOO_MOTORSPORT),
-            sensitivity = o.optInt("sens", 72),
-            brightness = o.optInt("br", 88),
-            decaySpeed = o.optInt("dec", 65),
-            useSystemVisualizer = o.optBoolean("sys", false)
-        )
-    }.getOrDefault(HaloRgbConfig())
 }

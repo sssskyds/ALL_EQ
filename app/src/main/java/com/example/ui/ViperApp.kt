@@ -24,22 +24,17 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LibraryMusic
-import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.outlined.GraphicEq
 import androidx.compose.material.icons.outlined.LibraryMusic
-import androidx.compose.material.icons.outlined.LightMode
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -73,10 +68,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.ui.components.MiniEqSparkline
-import com.example.ui.components.MonsterHaloVisualizerCanvas
 import com.example.ui.screens.EqualizerScreen
 import com.example.ui.screens.FxRackScreen
-import com.example.ui.screens.HaloVisualizerScreen
 import com.example.ui.screens.ProfilesScreen
 import com.example.ui.theme.ViperAmber
 import com.example.ui.theme.ViperEmerald
@@ -102,7 +95,6 @@ private data class NavDestination(
 private val navDestinations = listOf(
     NavDestination(ViperTab.EQUALIZER, "Equalizer", Icons.Filled.GraphicEq, Icons.Outlined.GraphicEq, "nav_equalizer"),
     NavDestination(ViperTab.FX_RACK, "FX Rack", Icons.Filled.Tune, Icons.Outlined.Tune, "nav_fx_rack"),
-    NavDestination(ViperTab.HALO_RGB, "Halo RGB", Icons.Filled.LightMode, Icons.Outlined.LightMode, "nav_halo_rgb"),
     NavDestination(ViperTab.PROFILES, "Profiles", Icons.Filled.LibraryMusic, Icons.Outlined.LibraryMusic, "nav_profiles")
 )
 
@@ -121,47 +113,9 @@ fun ViperApp(
         }
     }
 
-    // Exit full-screen Monster Halo mode on Back press
-    BackHandler(enabled = uiState.fullScreenHaloMode) {
-        viewModel.setFullScreenHalo(false)
-    }
-
     // Navigate back to Equalizer from secondary tabs
-    BackHandler(enabled = !uiState.fullScreenHaloMode && uiState.selectedTab != ViperTab.EQUALIZER) {
+    BackHandler(enabled = uiState.selectedTab != ViperTab.EQUALIZER) {
         viewModel.selectTab(ViperTab.EQUALIZER)
-    }
-
-    if (uiState.fullScreenHaloMode) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(ViperObsidian)
-        ) {
-            MonsterHaloVisualizerCanvas(
-                config = uiState.haloRgbConfig,
-                telemetry = uiState.haloTelemetry,
-                spectrum32 = uiState.liveSpectrum32,
-                isAudioPlaying = uiState.playbackState.isPlaying || uiState.haloTelemetry.systemVisualizerAttached,
-                fullBleed = true,
-                modifier = Modifier.fillMaxSize()
-            )
-            FilledTonalIconButton(
-                onClick = { viewModel.setFullScreenHalo(false) },
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .windowInsetsPadding(WindowInsets.statusBars)
-                    .padding(16.dp)
-                    .minimumInteractiveComponentSize()
-                    .testTag("exit_fullscreen_halo"),
-                colors = IconButtonDefaults.filledTonalIconButtonColors(
-                    containerColor = ViperRack.copy(alpha = 0.85f),
-                    contentColor = ViperInkPrimary
-                )
-            ) {
-                Icon(Icons.Filled.Close, contentDescription = "Exit full-screen Halo RGB visualizer")
-            }
-        }
-        return
     }
 
     BoxWithConstraints(
@@ -303,12 +257,6 @@ private fun MainTabContent(
             modifier = modifier
         )
 
-        ViperTab.HALO_RGB -> HaloVisualizerScreen(
-            uiState = uiState,
-            viewModel = viewModel,
-            modifier = modifier
-        )
-
         ViperTab.PROFILES -> ProfilesScreen(
             uiState = uiState,
             onSelectCategory = viewModel::setCategoryFilter,
@@ -342,10 +290,6 @@ private fun StudioTopHeader(
     onToggleMaster: () -> Unit
 ) {
     val active = uiState.activeConfig.masterEnabled
-    val haloAccent = Color(uiState.haloTelemetry.activeRgbHex)
-    val rgbStripAlpha = if (uiState.haloRgbConfig.enabled && uiState.playbackState.isPlaying) {
-        (0.35f + uiState.haloTelemetry.beatIntensity * 0.65f).coerceIn(0.25f, 1f)
-    } else 0f
 
     Surface(color = ViperRack, modifier = Modifier.fillMaxWidth()) {
         Column {
@@ -434,14 +378,11 @@ private fun StudioTopHeader(
                 }
             }
 
-            // Hairline divider illuminated dynamically by the iQOO Halo beat color when playing!
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (rgbStripAlpha > 0f) 2.dp else 1.dp)
-                    .background(
-                        if (rgbStripAlpha > 0f) haloAccent.copy(alpha = rgbStripAlpha) else ViperHairline
-                    )
+                    .height(if (active && uiState.playbackState.isPlaying) 2.dp else 1.dp)
+                    .background(if (active && uiState.playbackState.isPlaying) ViperEmerald.copy(alpha = 0.75f) else ViperHairline)
             )
         }
     }
