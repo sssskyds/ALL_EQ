@@ -24,6 +24,7 @@ import com.example.model.ClarityMode
 import com.example.model.ConvolverPreset
 import com.example.model.DdcProfile
 import com.example.model.DspConfig
+import com.example.model.EffectIntensity
 import com.example.model.EngineDiagnostics
 import com.example.model.EqBands
 import com.example.model.EqMode
@@ -253,8 +254,17 @@ class ViperAudioEngine(private val appContext: Context) {
 
         if (localPcmBusActive) return
 
-        if (globalModeChanged && activeExternalSessions.isEmpty()) {
-            scheduleAttachToBestSession(forceReclaim = true)
+        // Fix Bug #2: always inspect activeExternalSessions on audioFxExecutor (never on Main thread)
+        if (globalModeChanged) {
+            if (!audioFxExecutor.isShutdown) {
+                audioFxExecutor.execute {
+                    if (activeExternalSessions.isEmpty()) {
+                        attachToBestSessionOnFxThread(forceReclaim = true)
+                    } else {
+                        applyAllParametersOnFxThread(allowControlReclaim = true)
+                    }
+                }
+            }
             return
         }
         scheduleParameterApply()
@@ -615,11 +625,13 @@ class ViperAudioEngine(private val appContext: Context) {
         val avgPosBoostDb = posSum / effectiveGains31.size
 
         // 1. DynamicsProcessing (Live Per-Band 31B Post-EQ + Live 5B MBC + Per-Channel Gain/Pan + Limiter)
+        // Fix Bug #1: inspect dp.hasControl() explicitly and expose in EngineDiagnostics
+        var dpHasControl = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             var dp = dynamicsProcessing
             if (dp != null && active) {
-                val hasCtrl = runCatching { dp.hasControl() }.getOrDefault(false)
-                if (!hasCtrl) {
+                dpHasControl = runCatching { dp.hasControl() }.getOrDefault(false)
+                if (!dpHasControl) {
                     val now = System.currentTimeMillis()
                     if (allowControlReclaim && now - lastControlReclaimMs.get() >= RECLAIM_COOLDOWN_MS) {
                         lastControlReclaimMs.set(now)
@@ -629,13 +641,22 @@ class ViperAudioEngine(private val appContext: Context) {
                             activeExternalSessions[currentSessionId]
                         )
                         return
-                    } else {
-                        _diagnostics.value = _diagnostics.value.copy(
-                            statusMessage = "OEM audio effect holds Session #$currentSessionId priority; use local player/Synth for direct 32F DSP"
-                        )
                     }
                 }
             }
+
+            val legacyCtrl = legacyEqualizer?.let { runCatching { it.hasControl() }.getOrDefault(false) } ?: false
+            val effectiveCtrl = !active || dpHasControl || legacyCtrl
+            _diagnostics.value = _diagnostics.value.copy(
+                hasControl = effectiveCtrl,
+                statusMessage = when {
+                    !effectiveCtrl ->
+                        "OEM audio effect holds Session #$currentSessionId priority; use local player/Synth for direct 32F DSP"
+                    _diagnostics.value.statusMessage.startsWith("OEM audio effect holds") ->
+                        "Live non-root DSP active on ${_diagnostics.value.sessionLabel}"
+                    else -> _diagnostics.value.statusMessage
+                }
+            )
 
             dp = dynamicsProcessing
             dp?.let { effect ->
@@ -649,7 +670,7 @@ class ViperAudioEngine(private val appContext: Context) {
                         if (!dpStagesInitialized) {
                             val initEq = DynamicsProcessing.Eq(true, true, FIXED_HW_FREQS_31.size)
                             for (i in FIXED_HW_FREQS_31.indices) {
-                                val g = effectiveGains31[i].coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
+                                val g = effectiveGains31[i].coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
                                 initEq.setBand(i, DynamicsProcessing.EqBand(true, FIXED_HW_CUTOFFS_31[i], g))
                                 lastSentEq31[i] = g
                             }
@@ -672,7 +693,7 @@ class ViperAudioEngine(private val appContext: Context) {
                             }
 
                             for (i in FIXED_HW_FREQS_31.indices) {
-                                val g = effectiveGains31[i].coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
+                                val g = effectiveGains31[i].coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
                                 val prev = lastSentEq31[i]
                                 if (prev.isNaN() || abs(g - prev) >= 0.05f) {
                                     effect.setPostEqBandAllChannelsTo(
@@ -697,13 +718,20 @@ class ViperAudioEngine(private val appContext: Context) {
                     lastSentEq31.fill(Float.NaN)
                 }
             }
+        } else {
+            val legacyCtrl = legacyEqualizer?.let { runCatching { it.hasControl() }.getOrDefault(false) } ?: false
+            _diagnostics.value = _diagnostics.value.copy(hasControl = !active || legacyCtrl)
         }
 
-        // 2. Fallback Legacy Hardware Equalizer (API 24-27 or HALs without DynamicsProcessing)
+        // 2. Fallback Legacy Hardware Equalizer (API 24-27 or when DynamicsProcessing lacks control)
+        if (!dpHasControl && active && legacyEqualizer == null && currentSessionId >= 0) {
+            runCatching { legacyEqualizer = Equalizer(AUDIO_EFFECT_PRIORITY, currentSessionId) }
+        }
         legacyEqualizer?.let { eq ->
             runCatching {
-                eq.enabled = active
-                if (active) {
+                val useLegacyEq = active && !dpHasControl
+                eq.enabled = useLegacyEq
+                if (useLegacyEq) {
                     val numBands = eq.numberOfBands.toInt()
                     val minMb = eq.bandLevelRange[0].toFloat()
                     val maxMb = eq.bandLevelRange[1].toFloat()
@@ -717,26 +745,42 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 3. Hardware BassBoost — only on fallback HALs without DynamicsProcessing to avoid +17-20dB double bass
+        // 3. Hardware BassBoost — full fallback when DP lacks control, plus complementary punch for Moderate Subwoofer / Extreme Bass
         bassBoost?.let { bb ->
             runCatching {
-                val dpHandlesBass = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing != null)
+                val dpHandlesBass = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing != null && dpHasControl)
+                val xBass = if (cfg.classicEnhancers.xBassEnabled) cfg.classicEnhancers.xBassLevel * cfg.classicEnhancers.xBassIntensity.gainMultiplier else 0f
+                val dynBass = if (cfg.dynamicSystemEnabled) cfg.dynamicBassPct * 0.5f * cfg.dynamicSystemIntensity.gainMultiplier else 0f
+                val vBass = if (cfg.bassEnabled) cfg.bassStrength * cfg.bassIntensity.gainMultiplier else 0f
+                val combinedBass = (vBass + xBass * 0.45f + dynBass * 0.40f).coerceIn(0f, 140f)
+                val scale = when (cfg.bassMode) {
+                    BassMode.NATURAL -> 0.45f
+                    BassMode.PURE_BASS_PLUS -> 0.62f
+                    BassMode.SUBWOOFER -> 0.78f
+                }
+
                 if (dpHandlesBass) {
-                    if (bb.enabled) bb.enabled = false
+                    val complementaryStrength = when {
+                        !active -> 0
+                        cfg.bassEnabled && cfg.bassIntensity == EffectIntensity.EXTREME ->
+                            (combinedBass * 5.0f).roundToInt().coerceIn(0, 650)
+                        cfg.bassEnabled && cfg.bassIntensity == EffectIntensity.MODERATE && cfg.bassMode == BassMode.SUBWOOFER ->
+                            (combinedBass * 3.0f).roundToInt().coerceIn(0, 350)
+                        else -> 0
+                    }
+                    if (complementaryStrength > 1) {
+                        bb.enabled = true
+                        if (bb.strengthSupported) {
+                            bb.setStrength(complementaryStrength.toShort())
+                        }
+                    } else if (bb.enabled) {
+                        bb.enabled = false
+                    }
                 } else {
-                    val xBass = if (cfg.classicEnhancers.xBassEnabled) cfg.classicEnhancers.xBassLevel else 0
-                    val dynBass = if (cfg.dynamicSystemEnabled) cfg.dynamicBassPct / 2 else 0
-                    val vBass = if (cfg.bassEnabled) cfg.bassStrength else 0
-                    val combinedBass = (vBass + xBass * 0.45f + dynBass * 0.40f).coerceIn(0f, 100f)
                     val enableBass = active && combinedBass > 1f
                     bb.enabled = enableBass
                     if (enableBass && bb.strengthSupported) {
-                        val scale = when (cfg.bassMode) {
-                            BassMode.NATURAL -> 0.45f
-                            BassMode.PURE_BASS_PLUS -> 0.58f
-                            BassMode.SUBWOOFER -> 0.72f
-                        }
-                        bb.setStrength((combinedBass * 10f * scale).roundToInt().coerceIn(0, 800).toShort())
+                        bb.setStrength((combinedBass * 8.5f * scale).roundToInt().coerceIn(0, 900).toShort())
                     }
                 }
             }
@@ -745,12 +789,13 @@ class ViperAudioEngine(private val appContext: Context) {
         // 4. Hardware Virtualizer (Field Surround + X-Wide + BBE ViVA + VHE + 3-Band Imager + Haas cue)
         virtualizer?.let { virt ->
             runCatching {
-                val baseWidth = if (cfg.virtualizerEnabled) cfg.stereoWidth else 0
-                val xWide = if (cfg.classicEnhancers.xWideEnabled) cfg.classicEnhancers.xWideLevel else 0
-                val viva = if (cfg.classicEnhancers.bbeVivaEnabled) cfg.classicEnhancers.bbeVivaLevel else 0
-                val vhe = if (cfg.vheEnabled) cfg.vheQuality.level * 18 else 0
-                val imager = if (cfg.stereoImagerEnabled) (cfg.imagerMidWidth + cfg.imagerHighWidth) / 2 else 0
-                val haas = if (cfg.differentialSurroundEnabled) (cfg.differentialDelayMs * 4).coerceAtMost(85) else 0
+                val surrMult = cfg.surroundIntensity.wetMultiplier
+                val baseWidth = if (cfg.virtualizerEnabled) (cfg.stereoWidth * surrMult).roundToInt() else 0
+                val xWide = if (cfg.classicEnhancers.xWideEnabled) (cfg.classicEnhancers.xWideLevel * cfg.classicEnhancers.xWideIntensity.wetMultiplier).roundToInt() else 0
+                val viva = if (cfg.classicEnhancers.bbeVivaEnabled) (cfg.classicEnhancers.bbeVivaLevel * cfg.classicEnhancers.bbeVivaIntensity.wetMultiplier).roundToInt() else 0
+                val vhe = if (cfg.vheEnabled) (cfg.vheQuality.level * 20 * surrMult).roundToInt() else 0
+                val imager = if (cfg.stereoImagerEnabled) (((cfg.imagerMidWidth + cfg.imagerHighWidth) * 0.5f) * cfg.imagerIntensity.wetMultiplier).roundToInt() else 0
+                val haas = if (cfg.differentialSurroundEnabled) (cfg.differentialDelayMs * 4 * cfg.differentialIntensity.wetMultiplier).roundToInt().coerceAtMost(95) else 0
                 val combinedWidth = maxOf(baseWidth, xWide, viva, vhe, imager, haas).coerceIn(0, 100)
                 val enableVirt = active && combinedWidth > 1
                 virt.enabled = enableVirt
@@ -761,13 +806,20 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 5. Fallback LoudnessEnhancer (only when DynamicsProcessing unavailable)
+        // 5. Fallback LoudnessEnhancer (when DynamicsProcessing unavailable or lacks control)
         loudnessEnhancer?.let { le ->
             runCatching {
-                val useLoud = active && cfg.loudnessEnabled && cfg.outputGainDb > 0.1f && dynamicsProcessing == null
+                val dpActiveAndInControl = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing != null && dpHasControl)
+                val gateBoostDb = when (cfg.masterGateIntensity) {
+                    EffectIntensity.SLIGHT -> 0f
+                    EffectIntensity.MODERATE -> 1.0f
+                    EffectIntensity.EXTREME -> 2.8f
+                }
+                val targetGainDb = (if (cfg.loudnessEnabled) cfg.outputGainDb else 0f) + gateBoostDb
+                val useLoud = active && !dpActiveAndInControl && targetGainDb > 0.1f
                 le.enabled = useLoud
                 if (useLoud) {
-                    le.setTargetGain((cfg.outputGainDb * 100f).roundToInt().coerceIn(0, 1000))
+                    le.setTargetGain((targetGainDb * 100f).roundToInt().coerceIn(0, 1000))
                 }
             }
         }
@@ -817,16 +869,49 @@ class ViperAudioEngine(private val appContext: Context) {
             else -> 120f
         }
 
-        val baseThresh = if (cfg.mbcEnabled) band.thresholdDb else 0f
+        val mbcThreshOffset = when (cfg.mbcIntensity) {
+            EffectIntensity.SLIGHT -> 4f
+            EffectIntensity.MODERATE -> 0f
+            EffectIntensity.EXTREME -> -6f
+        }
+        val mbcRatioScale = when (cfg.mbcIntensity) {
+            EffectIntensity.SLIGHT -> 0.75f
+            EffectIntensity.MODERATE -> 1.0f
+            EffectIntensity.EXTREME -> 1.45f
+        }
+        val mbcPostScale = when (cfg.mbcIntensity) {
+            EffectIntensity.SLIGHT -> 0.60f
+            EffectIntensity.MODERATE -> 1.15f
+            EffectIntensity.EXTREME -> 1.55f
+        }
+        val mbcExtraDb = if (cfg.mbcEnabled && cfg.mbcIntensity == EffectIntensity.EXTREME) 2.0f else 0f
+
+        val fetThreshOffset = when (cfg.fetIntensity) {
+            EffectIntensity.SLIGHT -> 4f
+            EffectIntensity.MODERATE -> 0f
+            EffectIntensity.EXTREME -> -6f
+        }
+        val fetRatioScale = when (cfg.fetIntensity) {
+            EffectIntensity.SLIGHT -> 0.75f
+            EffectIntensity.MODERATE -> 1.0f
+            EffectIntensity.EXTREME -> 1.45f
+        }
+        val fetMakeupScale = when (cfg.fetIntensity) {
+            EffectIntensity.SLIGHT -> 0.60f
+            EffectIntensity.MODERATE -> 1.0f
+            EffectIntensity.EXTREME -> 1.55f
+        }
+
+        val baseThresh = if (cfg.mbcEnabled) (band.thresholdDb + mbcThreshOffset) else 0f
         val agcThresh = if (cfg.agcEnabled) (cfg.agcMaxOutputDb - 14f - cfg.agcStrength.factor * 6f) else 0f
-        val fetThresh = if (cfg.fetCompressor.enabled) cfg.fetCompressor.thresholdDb else 0f
+        val fetThresh = if (cfg.fetCompressor.enabled) (cfg.fetCompressor.thresholdDb + fetThreshOffset) else 0f
 
         val thresh = minOf(baseThresh, dynThresh, agcThresh, fetThresh).coerceIn(-40f, -1f)
         val ratio = maxOf(
-            if (cfg.mbcEnabled) band.ratio else 1.0f,
+            if (cfg.mbcEnabled) band.ratio * mbcRatioScale else 1.0f,
             if (cfg.eqMode.isDynamic) 2.4f else 1.0f,
             if (cfg.agcEnabled) 1.8f + cfg.agcStrength.factor * 3.5f else 1.0f,
-            if (cfg.fetCompressor.enabled) cfg.fetCompressor.ratio else 1.0f
+            if (cfg.fetCompressor.enabled) cfg.fetCompressor.ratio * fetRatioScale else 1.0f
         ).coerceIn(1.0f, 12.0f)
 
         val attackMs = when {
@@ -847,10 +932,10 @@ class ViperAudioEngine(private val appContext: Context) {
         } else 0f
 
         val postGain = (
-            (if (cfg.mbcEnabled) band.postGainDb else 0f) +
-                (if (cfg.fetCompressor.enabled) cfg.fetCompressor.makeupGainDb * 0.65f else 0f) +
+            (if (cfg.mbcEnabled) band.postGainDb * mbcPostScale + mbcExtraDb else 0f) +
+                (if (cfg.fetCompressor.enabled) cfg.fetCompressor.makeupGainDb * 0.70f * fetMakeupScale else 0f) +
                 agcGainDb
-            ).coerceIn(-6f, 10f)
+            ).coerceIn(-6f, 12f)
 
         return DynamicsProcessing.MbcBand(
             true,
@@ -889,19 +974,24 @@ class ViperAudioEngine(private val appContext: Context) {
         cfg: DspConfig,
         avgPosBoostDb: Float
     ) {
+        val gateBoostDb = when (cfg.masterGateIntensity) {
+            EffectIntensity.SLIGHT -> 0f
+            EffectIntensity.MODERATE -> 1.0f
+            EffectIntensity.EXTREME -> 2.8f
+        }
         val lufsOffset = if (cfg.agcEnabled) ((cfg.targetLufs + 14f) * 0.55f) else 0f
-        val explicitGain = if (cfg.loudnessEnabled) cfg.outputGainDb else 0f
-        val gentleHeadroom = if (cfg.autoHeadroomProtection && avgPosBoostDb > 3.5f) {
-            -((avgPosBoostDb - 3.5f) * 0.40f).coerceIn(0f, 2.5f)
+        val explicitGain = (if (cfg.loudnessEnabled) cfg.outputGainDb else 0f) + gateBoostDb
+        val gentleHeadroom = if (cfg.autoHeadroomProtection && avgPosBoostDb > 6.0f) {
+            -((avgPosBoostDb - 6.0f) * 0.30f).coerceIn(0f, 1.8f)
         } else 0f
 
-        val baseGainDb = (explicitGain + lufsOffset + gentleHeadroom).coerceIn(-12f, 10f)
+        val baseGainDb = (explicitGain + lufsOffset + gentleHeadroom).coerceIn(-12f, 12f)
         val pan = cfg.channelPan.coerceIn(-1f, 1f)
         val leftPanDb = if (pan > 0.02f) -(pan * 18f) else 0f
         val rightPanDb = if (pan < -0.02f) -(-pan * 18f) else 0f
 
-        effect.setInputGainbyChannel(0, (baseGainDb + leftPanDb).coerceIn(-24f, 10f))
-        effect.setInputGainbyChannel(1, (baseGainDb + rightPanDb).coerceIn(-24f, 10f))
+        effect.setInputGainbyChannel(0, (baseGainDb + leftPanDb).coerceIn(-24f, 12f))
+        effect.setInputGainbyChannel(1, (baseGainDb + rightPanDb).coerceIn(-24f, 12f))
     }
 
     private fun computeCompositeEqCurve(cfg: DspConfig, targetFreqs: List<Int>): List<Float> {
@@ -911,77 +1001,80 @@ class ViperAudioEngine(private val appContext: Context) {
         val conv = latestConvolverCurveRef.get()
         val ce = cfg.classicEnhancers
         val isSpeakerRoute = _detectedRoute.value == OutputRoute.SPEAKER
+        val presetMult = cfg.presetIntensity.gainMultiplier
 
         return List(targetFreqs.size) { idx ->
             val hz = targetFreqs[idx].toDouble()
             var g = if (userFreqs.size == targetFreqs.size) {
-                cfg.bandGains.getOrElse(idx) { 0f }
+                cfg.bandGains.getOrElse(idx) { 0f } * presetMult
             } else {
-                EqBands.interpolateAtFrequency(hz, userFreqs, cfg.bandGains)
+                EqBands.interpolateAtFrequency(hz, userFreqs, cfg.bandGains) * presetMult
             }
 
             if (cfg.ddcEnabled && ddc != null) {
-                g += EqBands.interpolateAtFrequency(hz, anchor10, ddc)
+                g += EqBands.interpolateAtFrequency(hz, anchor10, ddc) * cfg.ddcIntensity.gainMultiplier
             }
 
             if (cfg.convolverEnabled && conv != null) {
-                g += EqBands.interpolateAtFrequency(hz, anchor10, conv)
+                g += EqBands.interpolateAtFrequency(hz, anchor10, conv) * cfg.convolverIntensity.gainMultiplier
             }
 
             if (cfg.bassEnabled && cfg.bassStrength > 0) {
-                val factor = cfg.bassStrength / 100f
+                val factor = (cfg.bassStrength / 100f) * cfg.bassIntensity.gainMultiplier
                 val targetHz = cfg.bassFrequencyHz.toDouble()
                 val distOctaves = abs(ln(hz / targetHz) / ln(2.0))
                 if (distOctaves < 1.65) {
                     val weight = (1.0 - distOctaves / 1.65).toFloat()
                     val modeBoost = when (cfg.bassMode) {
-                        BassMode.NATURAL -> 4.2f
-                        BassMode.PURE_BASS_PLUS -> 6.2f
-                        BassMode.SUBWOOFER -> if (hz <= targetHz * 1.25) 8.2f else 3.2f
+                        BassMode.NATURAL -> 5.5f
+                        BassMode.PURE_BASS_PLUS -> 7.8f
+                        BassMode.SUBWOOFER -> if (hz <= targetHz * 1.25) 10.2f else 4.2f
                     }
                     g += weight * modeBoost * factor
                 }
             }
 
             if (cfg.clarityEnabled && cfg.clarityBoost > 0) {
-                val factor = cfg.clarityBoost / 100f
+                val factor = (cfg.clarityBoost / 100f) * cfg.clarityIntensity.gainMultiplier
                 g += when (cfg.clarityMode) {
                     ClarityMode.NATURAL -> when {
-                        hz in 1800.0..6500.0 -> 4.8f * factor
-                        hz > 6500.0 -> 2.8f * factor
+                        hz in 1800.0..6500.0 -> 6.2f * factor
+                        hz > 6500.0 -> 3.8f * factor
                         else -> 0f
                     }
                     ClarityMode.OZONE_PLUS -> when {
-                        hz in 220.0..420.0 -> -1.2f * factor
-                        hz >= 3000.0 -> 6.2f * factor
+                        hz in 220.0..420.0 -> -1.6f * factor
+                        hz >= 3000.0 -> 7.8f * factor
                         else -> 0f
                     }
                     ClarityMode.XHIFI -> when {
-                        hz >= 6000.0 -> 7.4f * factor
-                        hz >= 2500.0 -> 3.0f * factor
+                        hz >= 6000.0 -> 9.0f * factor
+                        hz >= 2500.0 -> 4.2f * factor
                         else -> 0f
                     }
                 }
             }
 
             if (cfg.vseEnabled && cfg.vseStrength > 0 && hz >= 5000.0) {
-                val vseFactor = cfg.vseStrength / 100f
+                val vseFactor = (cfg.vseStrength / 100f) * cfg.vseIntensity.gainMultiplier
                 val slope = ((hz - 5000.0) / 11000.0).coerceIn(0.25, 1.0).toFloat()
-                g += 5.2f * vseFactor * slope
+                g += 6.8f * vseFactor * slope
             }
 
             if (cfg.dynamicSystemEnabled) {
                 val dev = cfg.dynamicSystemDevice
-                val dynFactor = 0.45f + (cfg.dynamicBassPct / 100f) * 0.75f
+                val dynMult = cfg.dynamicSystemIntensity.gainMultiplier
+                val dynFactor = (0.45f + (cfg.dynamicBassPct / 100f) * 0.75f) * dynMult
                 if (hz <= 140.0) g += dev.lowBoostDb * dynFactor
-                if (hz >= 4000.0) g += dev.highLiftDb * 0.85f
+                if (hz >= 4000.0) g += dev.highLiftDb * 0.90f * dynMult
             }
 
             if (cfg.tube6n1jEnabled) {
+                val tMult = cfg.tube6n1jIntensity.gainMultiplier
                 g += when {
-                    hz in 100.0..380.0 -> 2.2f
-                    hz in 800.0..2000.0 -> 0.8f
-                    hz >= 8000.0 -> -1.4f
+                    hz in 100.0..380.0 -> 2.4f * tMult
+                    hz in 800.0..2000.0 -> 0.9f * tMult
+                    hz >= 8000.0 -> -1.4f * tMult
                     else -> 0f
                 }
             }
@@ -989,19 +1082,27 @@ class ViperAudioEngine(private val appContext: Context) {
             if (cfg.analogXEnabled) {
                 val drive = cfg.analogXLevel.drive
                 g += when {
-                    hz in 60.0..240.0 -> 3.2f * drive
-                    hz in 1500.0..4500.0 -> 1.4f * drive
+                    hz in 60.0..240.0 -> 3.4f * drive
+                    hz in 1500.0..4500.0 -> 1.5f * drive
                     hz >= 10000.0 -> -0.9f * drive
                     else -> 0f
                 }
             }
 
-            if (ce.xBassEnabled && hz <= 130.0) g += 4.6f * (ce.xBassLevel / 100f)
-            if (ce.bbeEnabled && (hz in 75.0..160.0 || hz >= 3200.0)) g += 3.6f * (ce.bbeLevel / 100f)
-            if (ce.crystalizerEnabled && (hz <= 90.0 || hz >= 4500.0)) g += 4.0f * (ce.crystalizerLevel / 100f)
-            if (ce.am3dEnabled && (hz <= 115.0 || hz in 2000.0..8500.0)) g += 3.2f * (ce.am3dLevel / 100f)
+            if (ce.xBassEnabled && hz <= 130.0) {
+                g += 4.6f * (ce.xBassLevel / 100f) * ce.xBassIntensity.gainMultiplier * 1.35f
+            }
+            if (ce.bbeEnabled && (hz in 75.0..160.0 || hz >= 3200.0)) {
+                g += 3.6f * (ce.bbeLevel / 100f) * ce.bbeIntensity.gainMultiplier * 1.35f
+            }
+            if (ce.crystalizerEnabled && (hz <= 90.0 || hz >= 4500.0)) {
+                g += 4.0f * (ce.crystalizerLevel / 100f) * ce.crystalizerIntensity.gainMultiplier * 1.35f
+            }
+            if (ce.am3dEnabled && (hz <= 115.0 || hz in 2000.0..8500.0)) {
+                g += 3.2f * (ce.am3dLevel / 100f) * ce.am3dIntensity.gainMultiplier * 1.35f
+            }
             if (ce.bongioviDpsEnabled) {
-                val b = ce.bongioviLevel / 100f
+                val b = (ce.bongioviLevel / 100f) * ce.bongioviIntensity.gainMultiplier * 1.35f
                 g += when {
                     hz <= 105.0 -> 3.6f * b
                     hz in 1200.0..5000.0 -> 2.8f * b
@@ -1011,11 +1112,12 @@ class ViperAudioEngine(private val appContext: Context) {
             }
 
             if (cfg.speakerOptimizationEnabled && isSpeakerRoute) {
+                val spkMult = cfg.speakerOptIntensity.gainMultiplier
                 g += when {
-                    hz <= 60.0 -> -2.5f
-                    hz in 100.0..220.0 -> 2.6f
-                    hz in 2000.0..6000.0 -> 3.0f
-                    else -> 0.5f
+                    hz <= 60.0 -> -2.5f * spkMult
+                    hz in 100.0..220.0 -> 2.8f * spkMult
+                    hz in 2000.0..6000.0 -> 3.2f * spkMult
+                    else -> 0.5f * spkMult
                 }
             }
 
@@ -1023,7 +1125,7 @@ class ViperAudioEngine(private val appContext: Context) {
                 g += configCureRoll(cfg)
             }
 
-            g.coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
+            g.coerceIn(EqBands.DSP_MIN_DB, EqBands.DSP_MAX_DB)
         }
     }
 

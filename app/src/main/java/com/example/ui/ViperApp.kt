@@ -141,7 +141,7 @@ fun ViperApp(
                 config = uiState.haloRgbConfig,
                 telemetry = uiState.haloTelemetry,
                 spectrum32 = uiState.liveSpectrum32,
-                isAudioPlaying = uiState.playbackState.isPlaying,
+                isAudioPlaying = uiState.playbackState.isPlaying || uiState.haloTelemetry.systemVisualizerAttached,
                 fullBleed = true,
                 modifier = Modifier.fillMaxSize()
             )
@@ -285,6 +285,8 @@ private fun MainTabContent(
             onUpdateBand = viewModel::updateBandGain,
             onUpdateDynamicEqBand = viewModel::updateDynamicEqBand,
             onApplyPreset = viewModel::applyPreset,
+            onSelectPresetIntensity = viewModel::setPresetIntensity,
+            onApplyGlobalIntensity = viewModel::applyGlobalIntensity,
             onFlatten = viewModel::flattenEqualizer,
             onOpenSavePreset = { viewModel.setSavePresetDialogVisible(true) },
             onToggleAudition = viewModel::toggleAuditionSynth,
@@ -315,13 +317,16 @@ private fun MainTabContent(
                 viewModel.applyPreset(preset)
                 viewModel.selectTab(ViperTab.EQUALIZER)
             },
+            onSelectPresetIntensity = viewModel::setPresetIntensity,
             onDeleteCustomPreset = viewModel::deleteCustomPreset,
             onOpenSavePreset = { viewModel.setSavePresetDialogVisible(true) },
             onSetDdcEnabled = viewModel::setDdcEnabled,
+            onSelectDdcIntensity = viewModel::setDdcIntensity,
             onSelectDdc = viewModel::selectDdcProfile,
             onDeleteCustomDdc = viewModel::deleteCustomDdc,
             onImportVdc = viewModel::importVdcUri,
             onSetConvolverEnabled = viewModel::setConvolverEnabled,
+            onSelectConvolverIntensity = viewModel::setConvolverIntensity,
             onSetConvolverCrossChannel = viewModel::setConvolverCrossChannel,
             onSelectConvolver = viewModel::selectConvolverPreset,
             onDeleteCustomConvolver = viewModel::deleteCustomConvolver,

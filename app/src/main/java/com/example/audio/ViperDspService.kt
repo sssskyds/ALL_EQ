@@ -84,9 +84,8 @@ class ViperDspService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 ViperEngineHolder.getIqooLightController(applicationContext).cancelBeatNotification()
-                ViperEngineHolder.getHybridPlayer(applicationContext).stop {
-                    engine.setLocalPcmBusActive(false)
-                }
+                ViperEngineHolder.getHybridPlayer(applicationContext).stop()
+                engine.releaseEffects()
                 engine.updateForegroundServiceStatus(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()

@@ -10,6 +10,18 @@ enum class OutputRoute(val label: String, val shortLabel: String) {
     USB_DAC("USB Audio DAC", "USB DAC")
 }
 
+enum class EffectIntensity(
+    val label: String,
+    val shortLabel: String,
+    val gainMultiplier: Float,
+    val wetMultiplier: Float,
+    val description: String
+) {
+    SLIGHT("Slight", "Slight", 0.55f, 0.55f, "Subtle audiophile polish with wide dynamic headroom"),
+    MODERATE("Moderate", "Moderate", 1.10f, 1.05f, "Clearly audible, rich studio-grade punch & clarity"),
+    EXTREME("Extreme", "Extreme", 1.65f, 1.60f, "Maximum high-impact bass, width, warmth & loudness")
+}
+
 enum class EqMode(
     val label: String,
     val shortLabel: String,
@@ -238,19 +250,26 @@ data class FetCompressorConfig(
 
 data class ClassicEnhancersConfig(
     val xBassEnabled: Boolean = false,
-    val xBassLevel: Int = 45,
+    val xBassLevel: Int = 55,
+    val xBassIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val xWideEnabled: Boolean = false,
-    val xWideLevel: Int = 40,
+    val xWideLevel: Int = 55,
+    val xWideIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val bbeEnabled: Boolean = false,
-    val bbeLevel: Int = 45,
+    val bbeLevel: Int = 55,
+    val bbeIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val bbeVivaEnabled: Boolean = false,
-    val bbeVivaLevel: Int = 40,
+    val bbeVivaLevel: Int = 55,
+    val bbeVivaIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val crystalizerEnabled: Boolean = false,
-    val crystalizerLevel: Int = 50,
+    val crystalizerLevel: Int = 60,
+    val crystalizerIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val am3dEnabled: Boolean = false,
-    val am3dLevel: Int = 45,
+    val am3dLevel: Int = 55,
+    val am3dIntensity: EffectIntensity = EffectIntensity.MODERATE,
     val bongioviDpsEnabled: Boolean = false,
-    val bongioviLevel: Int = 50
+    val bongioviLevel: Int = 60,
+    val bongioviIntensity: EffectIntensity = EffectIntensity.MODERATE
 )
 
 data class DdcProfile(
@@ -376,7 +395,28 @@ data class DspConfig(
     val audioQuality: HiResAudioQuality = HiResAudioQuality.HIRES_96K_32F,
     val autoHeadroomProtection: Boolean = true,
     val globalMixMode: Boolean = true,
-    val autoSwitchRoute: Boolean = true
+    val autoSwitchRoute: Boolean = true,
+
+    // Master Preset & EQ Intensity (Slight / Moderate / Extreme)
+    val presetIntensity: EffectIntensity = EffectIntensity.MODERATE,
+
+    // Per-Module Intensity Modes (Slight / Moderate / Extreme)
+    val ddcIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val convolverIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val vseIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val bassIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val clarityIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val dynamicSystemIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val tube6n1jIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val surroundIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val differentialIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val imagerIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val reverbIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val modulationIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val mbcIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val fetIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val speakerOptIntensity: EffectIntensity = EffectIntensity.MODERATE,
+    val masterGateIntensity: EffectIntensity = EffectIntensity.MODERATE
 )
 
 fun defaultMbcBands(): List<MbcBandConfig> = listOf(
@@ -402,6 +442,7 @@ data class EngineDiagnostics(
     val reverbAvailable: Boolean = false,
     val foregroundServiceRunning: Boolean = false,
     val activeExternalApp: String? = null,
+    val hasControl: Boolean = true,
     val statusMessage: String = "Non-root AudioFX ready"
 )
 
@@ -410,6 +451,8 @@ object EqBands {
     val labels = EqMode.FIR_10.labels
     const val MIN_DB = -12f
     const val MAX_DB = 12f
+    const val DSP_MIN_DB = -15f
+    const val DSP_MAX_DB = 15f
 
     /**
      * Smooth logarithmic resampling so switching between 10/15/20/25/31 bands

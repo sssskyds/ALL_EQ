@@ -17,6 +17,7 @@ import com.example.model.DdcProfile
 import com.example.model.DspConfig
 import com.example.model.DynamicEqBandParams
 import com.example.model.DynamicSystemDevice
+import com.example.model.EffectIntensity
 import com.example.model.EqMode
 import com.example.model.FetCompressorConfig
 import com.example.model.HaloPalette
@@ -171,13 +172,13 @@ class DspRepository(private val context: Context) {
         put("analogXLevel", c.analogXLevel.name)
         put("classicEnhancers", JSONObject().apply {
             val e = c.classicEnhancers
-            put("xBassE", e.xBassEnabled); put("xBassL", e.xBassLevel)
-            put("xWideE", e.xWideEnabled); put("xWideL", e.xWideLevel)
-            put("bbeE", e.bbeEnabled); put("bbeL", e.bbeLevel)
-            put("vivaE", e.bbeVivaEnabled); put("vivaL", e.bbeVivaLevel)
-            put("crystE", e.crystalizerEnabled); put("crystL", e.crystalizerLevel)
-            put("am3dE", e.am3dEnabled); put("am3dL", e.am3dLevel)
-            put("bongiE", e.bongioviDpsEnabled); put("bongiL", e.bongioviLevel)
+            put("xBassE", e.xBassEnabled); put("xBassL", e.xBassLevel); put("xBassI", e.xBassIntensity.name)
+            put("xWideE", e.xWideEnabled); put("xWideL", e.xWideLevel); put("xWideI", e.xWideIntensity.name)
+            put("bbeE", e.bbeEnabled); put("bbeL", e.bbeLevel); put("bbeI", e.bbeIntensity.name)
+            put("vivaE", e.bbeVivaEnabled); put("vivaL", e.bbeVivaLevel); put("vivaI", e.bbeVivaIntensity.name)
+            put("crystE", e.crystalizerEnabled); put("crystL", e.crystalizerLevel); put("crystI", e.crystalizerIntensity.name)
+            put("am3dE", e.am3dEnabled); put("am3dL", e.am3dLevel); put("am3dI", e.am3dIntensity.name)
+            put("bongiE", e.bongioviDpsEnabled); put("bongiL", e.bongioviLevel); put("bongiI", e.bongioviIntensity.name)
         })
         put("virtualizerEnabled", c.virtualizerEnabled)
         put("stereoWidth", c.stereoWidth)
@@ -233,10 +234,30 @@ class DspRepository(private val context: Context) {
         put("autoHeadroomProtection", c.autoHeadroomProtection)
         put("globalMixMode", c.globalMixMode)
         put("autoSwitchRoute", c.autoSwitchRoute)
+        put("presetIntensity", c.presetIntensity.name)
+        put("ddcIntensity", c.ddcIntensity.name)
+        put("convolverIntensity", c.convolverIntensity.name)
+        put("vseIntensity", c.vseIntensity.name)
+        put("bassIntensity", c.bassIntensity.name)
+        put("clarityIntensity", c.clarityIntensity.name)
+        put("dynamicSystemIntensity", c.dynamicSystemIntensity.name)
+        put("tube6n1jIntensity", c.tube6n1jIntensity.name)
+        put("surroundIntensity", c.surroundIntensity.name)
+        put("differentialIntensity", c.differentialIntensity.name)
+        put("imagerIntensity", c.imagerIntensity.name)
+        put("reverbIntensity", c.reverbIntensity.name)
+        put("modulationIntensity", c.modulationIntensity.name)
+        put("mbcIntensity", c.mbcIntensity.name)
+        put("fetIntensity", c.fetIntensity.name)
+        put("speakerOptIntensity", c.speakerOptIntensity.name)
+        put("masterGateIntensity", c.masterGateIntensity.name)
     }.toString()
 
     private fun parseConfig(json: String): DspConfig = runCatching {
         val o = JSONObject(json)
+        fun optIntensity(obj: JSONObject, key: String): EffectIntensity =
+            runCatching { EffectIntensity.valueOf(obj.optString(key)) }.getOrDefault(EffectIntensity.MODERATE)
+
         val mode = runCatching { EqMode.valueOf(o.optString("eqMode")) }.getOrDefault(EqMode.FIR_10)
         val arr = o.optJSONArray("bandGains")
         val bands = if (arr != null && arr.length() == mode.bandCount) {
@@ -246,13 +267,27 @@ class DspRepository(private val context: Context) {
         }
         val ceObj = o.optJSONObject("classicEnhancers")
         val enhancers = if (ceObj != null) ClassicEnhancersConfig(
-            xBassEnabled = ceObj.optBoolean("xBassE"), xBassLevel = ceObj.optInt("xBassL", 45),
-            xWideEnabled = ceObj.optBoolean("xWideE"), xWideLevel = ceObj.optInt("xWideL", 40),
-            bbeEnabled = ceObj.optBoolean("bbeE"), bbeLevel = ceObj.optInt("bbeL", 45),
-            bbeVivaEnabled = ceObj.optBoolean("vivaE"), bbeVivaLevel = ceObj.optInt("vivaL", 40),
-            crystalizerEnabled = ceObj.optBoolean("crystE"), crystalizerLevel = ceObj.optInt("crystL", 50),
-            am3dEnabled = ceObj.optBoolean("am3dE"), am3dLevel = ceObj.optInt("am3dL", 45),
-            bongioviDpsEnabled = ceObj.optBoolean("bongiE"), bongioviLevel = ceObj.optInt("bongiL", 50)
+            xBassEnabled = ceObj.optBoolean("xBassE"),
+            xBassLevel = ceObj.optInt("xBassL", 55),
+            xBassIntensity = optIntensity(ceObj, "xBassI"),
+            xWideEnabled = ceObj.optBoolean("xWideE"),
+            xWideLevel = ceObj.optInt("xWideL", 55),
+            xWideIntensity = optIntensity(ceObj, "xWideI"),
+            bbeEnabled = ceObj.optBoolean("bbeE"),
+            bbeLevel = ceObj.optInt("bbeL", 55),
+            bbeIntensity = optIntensity(ceObj, "bbeI"),
+            bbeVivaEnabled = ceObj.optBoolean("vivaE"),
+            bbeVivaLevel = ceObj.optInt("vivaL", 55),
+            bbeVivaIntensity = optIntensity(ceObj, "vivaI"),
+            crystalizerEnabled = ceObj.optBoolean("crystE"),
+            crystalizerLevel = ceObj.optInt("crystL", 60),
+            crystalizerIntensity = optIntensity(ceObj, "crystI"),
+            am3dEnabled = ceObj.optBoolean("am3dE"),
+            am3dLevel = ceObj.optInt("am3dL", 55),
+            am3dIntensity = optIntensity(ceObj, "am3dI"),
+            bongioviDpsEnabled = ceObj.optBoolean("bongiE"),
+            bongioviLevel = ceObj.optInt("bongiL", 60),
+            bongioviIntensity = optIntensity(ceObj, "bongiI")
         ) else ClassicEnhancersConfig()
 
         val fetObj = o.optJSONObject("fet")
@@ -360,7 +395,24 @@ class DspRepository(private val context: Context) {
             audioQuality = runCatching { HiResAudioQuality.valueOf(o.optString("audioQuality")) }.getOrDefault(HiResAudioQuality.HIRES_96K_32F),
             autoHeadroomProtection = o.optBoolean("autoHeadroomProtection", true),
             globalMixMode = o.optBoolean("globalMixMode", true),
-            autoSwitchRoute = o.optBoolean("autoSwitchRoute", true)
+            autoSwitchRoute = o.optBoolean("autoSwitchRoute", true),
+            presetIntensity = optIntensity(o, "presetIntensity"),
+            ddcIntensity = optIntensity(o, "ddcIntensity"),
+            convolverIntensity = optIntensity(o, "convolverIntensity"),
+            vseIntensity = optIntensity(o, "vseIntensity"),
+            bassIntensity = optIntensity(o, "bassIntensity"),
+            clarityIntensity = optIntensity(o, "clarityIntensity"),
+            dynamicSystemIntensity = optIntensity(o, "dynamicSystemIntensity"),
+            tube6n1jIntensity = optIntensity(o, "tube6n1jIntensity"),
+            surroundIntensity = optIntensity(o, "surroundIntensity"),
+            differentialIntensity = optIntensity(o, "differentialIntensity"),
+            imagerIntensity = optIntensity(o, "imagerIntensity"),
+            reverbIntensity = optIntensity(o, "reverbIntensity"),
+            modulationIntensity = optIntensity(o, "modulationIntensity"),
+            mbcIntensity = optIntensity(o, "mbcIntensity"),
+            fetIntensity = optIntensity(o, "fetIntensity"),
+            speakerOptIntensity = optIntensity(o, "speakerOptIntensity"),
+            masterGateIntensity = optIntensity(o, "masterGateIntensity")
         )
     }.getOrDefault(DspConfig())
 

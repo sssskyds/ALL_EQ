@@ -31,6 +31,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.model.EffectIntensity
+import com.example.ui.theme.ViperAmber
+import com.example.ui.theme.ViperCyan
 import com.example.ui.theme.ViperEmerald
 import com.example.ui.theme.ViperHairline
 import com.example.ui.theme.ViperInkMuted
@@ -262,3 +265,74 @@ fun studioSwitchColors(accent: Color) = SwitchDefaults.colors(
     uncheckedTrackColor = ViperSlot,
     uncheckedBorderColor = ViperHairline
 )
+
+@Composable
+fun IntensityModeRow(
+    selected: EffectIntensity,
+    accentColor: Color,
+    label: String = "Effect Strength",
+    tagPrefix: String = "intensity",
+    onSelect: (EffectIntensity) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = label, style = MaterialTheme.typography.labelMedium, color = ViperInkSecondary)
+            Text(
+                text = when (selected) {
+                    EffectIntensity.SLIGHT -> "SUBTLE (0.55×)"
+                    EffectIntensity.MODERATE -> "BALANCED (1.10×)"
+                    EffectIntensity.EXTREME -> "MAX PUNCH (1.65×)"
+                },
+                style = MaterialTheme.typography.labelSmall,
+                color = accentColor
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            EffectIntensity.entries.forEach { level ->
+                val isSelected = selected == level
+                val chipColor = when (level) {
+                    EffectIntensity.SLIGHT -> ViperCyan
+                    EffectIntensity.MODERATE -> accentColor
+                    EffectIntensity.EXTREME -> ViperAmber
+                }
+                Surface(
+                    modifier = Modifier
+                        .weight(1f)
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onSelect(level) }
+                        .testTag("${tagPrefix}_${level.name.lowercase()}"),
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (isSelected) chipColor.copy(alpha = 0.20f) else ViperSlot,
+                    border = BorderStroke(
+                        width = if (isSelected) 1.5.dp else 1.dp,
+                        color = if (isSelected) chipColor else ViperHairline
+                    )
+                ) {
+                    Box(
+                        modifier = Modifier.padding(vertical = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = level.label,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isSelected) chipColor else ViperInkSecondary
+                        )
+                    }
+                }
+            }
+        }
+    }
+}

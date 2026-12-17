@@ -20,6 +20,7 @@ import com.example.model.DdcProfile
 import com.example.model.DspConfig
 import com.example.model.DynamicEqBandParams
 import com.example.model.DynamicSystemDevice
+import com.example.model.EffectIntensity
 import com.example.model.EngineDiagnostics
 import com.example.model.EqBands
 import com.example.model.EqMode
@@ -279,6 +280,80 @@ class ViperViewModel(application: Application) : AndroidViewModel(application) {
         }
         if (!silent) emitMessage("Applied \"${preset.name}\"")
     }
+
+    fun setPresetIntensity(intensity: EffectIntensity) {
+        mutateActiveConfig { it.copy(presetIntensity = intensity) }
+        emitMessage("Preset & EQ Intensity: ${intensity.label}")
+    }
+
+    fun applyGlobalIntensity(intensity: EffectIntensity) {
+        val analogLvl = when (intensity) {
+            EffectIntensity.SLIGHT -> AnalogXLevel.SLIGHT
+            EffectIntensity.MODERATE -> AnalogXLevel.MODERATE
+            EffectIntensity.EXTREME -> AnalogXLevel.EXTREME
+        }
+        val agcLvl = when (intensity) {
+            EffectIntensity.SLIGHT -> AgcStrength.SLIGHT
+            EffectIntensity.MODERATE -> AgcStrength.MODERATE
+            EffectIntensity.EXTREME -> AgcStrength.EXTREME
+        }
+        val cureLvl = when (intensity) {
+            EffectIntensity.SLIGHT -> CureTechLevel.SLIGHT
+            EffectIntensity.MODERATE -> CureTechLevel.MODERATE
+            EffectIntensity.EXTREME -> CureTechLevel.EXTREME
+        }
+        mutateActiveConfig { cfg ->
+            cfg.copy(
+                presetIntensity = intensity,
+                ddcIntensity = intensity,
+                convolverIntensity = intensity,
+                vseIntensity = intensity,
+                bassIntensity = intensity,
+                clarityIntensity = intensity,
+                dynamicSystemIntensity = intensity,
+                tube6n1jIntensity = intensity,
+                analogXLevel = analogLvl,
+                classicEnhancers = cfg.classicEnhancers.copy(
+                    xBassIntensity = intensity,
+                    xWideIntensity = intensity,
+                    bbeIntensity = intensity,
+                    bbeVivaIntensity = intensity,
+                    crystalizerIntensity = intensity,
+                    am3dIntensity = intensity,
+                    bongioviIntensity = intensity
+                ),
+                surroundIntensity = intensity,
+                differentialIntensity = intensity,
+                imagerIntensity = intensity,
+                reverbIntensity = intensity,
+                modulationIntensity = intensity,
+                agcStrength = agcLvl,
+                mbcIntensity = intensity,
+                fetIntensity = intensity,
+                cureTechLevel = cureLvl,
+                speakerOptIntensity = intensity,
+                masterGateIntensity = intensity
+            )
+        }
+        emitMessage("All DSP modules set to ${intensity.label} mode")
+    }
+
+    fun setDdcIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(ddcIntensity = v) }
+    fun setConvolverIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(convolverIntensity = v) }
+    fun setVseIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(vseIntensity = v) }
+    fun setBassIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(bassIntensity = v) }
+    fun setClarityIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(clarityIntensity = v) }
+    fun setDynamicSystemIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(dynamicSystemIntensity = v) }
+    fun setTube6n1jIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(tube6n1jIntensity = v) }
+    fun setSurroundIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(surroundIntensity = v) }
+    fun setDifferentialIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(differentialIntensity = v) }
+    fun setImagerIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(imagerIntensity = v) }
+    fun setReverbIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(reverbIntensity = v) }
+    fun setModulationIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(modulationIntensity = v) }
+    fun setMbcIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(mbcIntensity = v) }
+    fun setFetIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(fetIntensity = v) }
+    fun setSpeakerOptIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(speakerOptIntensity = v) }
+    fun setMasterGateIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(masterGateIntensity = v) }
 
     // --- DDC & Convolver ---
     fun setDdcEnabled(enabled: Boolean) = mutateActiveConfig { it.copy(ddcEnabled = enabled) }

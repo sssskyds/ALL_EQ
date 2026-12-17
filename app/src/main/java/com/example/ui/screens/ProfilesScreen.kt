@@ -57,11 +57,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.ConvolverPreset
 import com.example.model.DdcProfile
+import com.example.model.EffectIntensity
 import com.example.model.EngineDiagnostics
 import com.example.model.PresetCategory
 import com.example.model.ReverbSpace
 import com.example.model.SoundPreset
 import com.example.ui.ViperUiState
+import com.example.ui.components.IntensityModeRow
 import com.example.ui.components.LabeledStudioSlider
 import com.example.ui.components.MiniEqSparkline
 import com.example.ui.components.ModeChip
@@ -95,13 +97,16 @@ fun ProfilesScreen(
     onSelectCategory: (PresetCategory) -> Unit,
     onSearchChange: (String) -> Unit,
     onApplyPreset: (SoundPreset) -> Unit,
+    onSelectPresetIntensity: (EffectIntensity) -> Unit,
     onDeleteCustomPreset: (String) -> Unit,
     onOpenSavePreset: () -> Unit,
     onSetDdcEnabled: (Boolean) -> Unit,
+    onSelectDdcIntensity: (EffectIntensity) -> Unit,
     onSelectDdc: (String) -> Unit,
     onDeleteCustomDdc: (String) -> Unit,
     onImportVdc: (Uri) -> Unit,
     onSetConvolverEnabled: (Boolean) -> Unit,
+    onSelectConvolverIntensity: (EffectIntensity) -> Unit,
     onSetConvolverCrossChannel: (Int) -> Unit,
     onSelectConvolver: (ConvolverPreset) -> Unit,
     onDeleteCustomConvolver: (String) -> Unit,
@@ -162,6 +167,25 @@ fun ProfilesScreen(
 
         when (subTab) {
             ProfileSubTab.PRESETS -> {
+                item {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(16.dp),
+                        color = ViperRack,
+                        border = BorderStroke(1.dp, ViperHairline)
+                    ) {
+                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                            IntensityModeRow(
+                                selected = cfg.presetIntensity,
+                                accentColor = ViperEmerald,
+                                label = "Preset & EQ Intensity",
+                                tagPrefix = "profiles_preset_intensity",
+                                onSelect = onSelectPresetIntensity
+                            )
+                        }
+                    }
+                }
+
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -260,6 +284,14 @@ fun ProfilesScreen(
                                 )
                             }
 
+                            IntensityModeRow(
+                                selected = cfg.ddcIntensity,
+                                accentColor = ViperCyan,
+                                label = "DDC Correction Strength",
+                                tagPrefix = "ddc_intensity",
+                                onSelect = onSelectDdcIntensity
+                            )
+
                             Button(
                                 onClick = { vdcPicker.launch(arrayOf("*/*")) },
                                 modifier = Modifier.fillMaxWidth().testTag("import_vdc_button"),
@@ -312,6 +344,14 @@ fun ProfilesScreen(
                                     colors = studioSwitchColors(ViperAmber)
                                 )
                             }
+
+                            IntensityModeRow(
+                                selected = cfg.convolverIntensity,
+                                accentColor = ViperAmber,
+                                label = "Convolver Wet Strength",
+                                tagPrefix = "convolver_intensity",
+                                onSelect = onSelectConvolverIntensity
+                            )
 
                             LabeledStudioSlider(
                                 label = "Cross Channel Blend",

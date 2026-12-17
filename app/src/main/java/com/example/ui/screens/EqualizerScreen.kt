@@ -37,10 +37,12 @@ import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Speaker
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Usb
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.FilledTonalIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -58,11 +60,13 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.model.DynamicEqBandParams
+import com.example.model.EffectIntensity
 import com.example.model.EqMode
 import com.example.model.HiResAudioQuality
 import com.example.model.OutputRoute
 import com.example.model.SoundPreset
 import com.example.ui.ViperUiState
+import com.example.ui.components.IntensityModeRow
 import com.example.ui.components.InteractiveEqCurveCanvas
 import com.example.ui.components.LabeledStudioSlider
 import com.example.ui.components.ModeChip
@@ -90,6 +94,8 @@ fun EqualizerScreen(
     onUpdateBand: (Int, Float) -> Unit,
     onUpdateDynamicEqBand: (Int, DynamicEqBandParams) -> Unit,
     onApplyPreset: (SoundPreset) -> Unit,
+    onSelectPresetIntensity: (EffectIntensity) -> Unit,
+    onApplyGlobalIntensity: (EffectIntensity) -> Unit,
     onFlatten: () -> Unit,
     onOpenSavePreset: () -> Unit,
     onToggleAudition: () -> Unit,
@@ -122,6 +128,43 @@ fun EqualizerScreen(
             detectedRoute = uiState.diagnostics.activeRoute,
             onSelectRoute = onSelectRoute
         )
+
+        // OEM Control Alert Banner when system sound effects hold priority over DynamicsProcessing
+        AnimatedVisibility(visible = !uiState.diagnostics.hasControl && cfg.masterEnabled) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("oem_control_alert_banner"),
+                shape = RoundedCornerShape(14.dp),
+                color = ViperAmber.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, ViperAmber.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Warning,
+                        contentDescription = "OEM audio effect priority conflict",
+                        tint = ViperAmber,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "OEM Sound Effect Holds HAL Priority",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = ViperAmber
+                        )
+                        Text(
+                            text = "Switch iQOO DeepX / Monster Sound / Dolby to Off (Original) in System Sound settings for external players, or play local files / Audition Synth for direct 32-bit Float DSP.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = ViperInkPrimary
+                        )
+                    }
+                }
+            }
+        }
 
         // 2. Multi-Band EQ Mode Strip (10B FIR / 15B / 20B / 25B / 31B ISO / DynEQ)
         LazyRow(
@@ -179,6 +222,42 @@ fun EqualizerScreen(
                         preset = preset,
                         isSelected = preset.id == cfg.activePresetId,
                         onClick = { onApplyPreset(preset) }
+                    )
+                }
+            }
+        }
+
+        // Master Preset & EQ Intensity (Slight / Moderate / Extreme) + 1-Tap Apply to All FX
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(16.dp),
+            color = ViperRack,
+            border = BorderStroke(1.dp, ViperHairline)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                IntensityModeRow(
+                    selected = cfg.presetIntensity,
+                    accentColor = ViperEmerald,
+                    label = "Master Preset & EQ Intensity",
+                    tagPrefix = "eq_preset_intensity",
+                    onSelect = onSelectPresetIntensity
+                )
+                OutlinedButton(
+                    onClick = { onApplyGlobalIntensity(cfg.presetIntensity) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .testTag("apply_global_intensity_button"),
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, ViperEmerald.copy(alpha = 0.5f))
+                ) {
+                    Text(
+                        text = "Apply ${cfg.presetIntensity.label} Mode to All FX Modules",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = ViperEmerald
                     )
                 }
             }

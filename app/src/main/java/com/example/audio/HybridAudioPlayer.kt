@@ -814,8 +814,27 @@ class HybridAudioPlayer(context: Context? = null) {
     }
 
     fun destroy() {
-        stop()
+        stopRequested = true
+        activeOnStoppedCallback = null
+        val trackSnapshot = activeTrack
+        activeTrack = null
+        runCatching {
+            trackSnapshot?.pause()
+            trackSnapshot?.flush()
+        }
+        playbackJob?.cancel()
+        playbackJob = null
         scope.cancel()
         audioExecutor.shutdown()
+        releaseTrackQuietly(trackSnapshot)
+        unregisterNoisyReceiver()
+        abandonAudioFocus()
+        _playbackState.value = _playbackState.value.copy(
+            isPlaying = false,
+            isLocalTrack = false,
+            trackTitle = "Hi-Res Studio Audition Synth",
+            audioSessionId = 0
+        )
+        _analysis.value = AudioFrameAnalysis(List(32) { 0f }, 0f, 0f, 0f, 0f)
     }
 }

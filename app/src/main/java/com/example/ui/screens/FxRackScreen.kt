@@ -68,12 +68,14 @@ import com.example.model.BassMode
 import com.example.model.ClarityMode
 import com.example.model.CureTechLevel
 import com.example.model.DynamicSystemDevice
+import com.example.model.EffectIntensity
 import com.example.model.HiResAudioQuality
 import com.example.model.ModulationEffect
 import com.example.model.ReverbSpace
 import com.example.model.VheQuality
 import com.example.ui.ViperUiState
 import com.example.ui.ViperViewModel
+import com.example.ui.components.IntensityModeRow
 import com.example.ui.components.LabeledStudioSlider
 import com.example.ui.components.ModeChip
 import com.example.ui.components.SettingToggleRow
@@ -163,7 +165,9 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
                 ModeChip(mode.label, cfg.bassMode == mode, ViperAmber) { vm.setBassMode(mode) }
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+        IntensityModeRow(cfg.bassIntensity, ViperAmber, "Bass Intensity", "bass_intensity", vm::setBassIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Bass Boost", "${cfg.bassStrength}%", cfg.bassStrength.toFloat(), 0f..100f, ViperAmber, "slider_bass_strength") {
             vm.setBassStrength(it.roundToInt())
         }
@@ -188,6 +192,8 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
+        IntensityModeRow(cfg.clarityIntensity, ViperCyan, "Clarity Intensity", "clarity_intensity", vm::setClarityIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         Text(cfg.clarityMode.description, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
         Spacer(modifier = Modifier.height(8.dp))
         LabeledStudioSlider("Clarity Gain", String.format(Locale.US, "+%.1f dB", cfg.clarityBoost * 0.12f), cfg.clarityBoost.toFloat(), 0f..100f, ViperCyan, "slider_clarity_boost") {
@@ -205,6 +211,8 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
         switchTag = "switch_vse",
         onToggle = vm::setVseEnabled
     ) {
+        IntensityModeRow(cfg.vseIntensity, ViperEmerald, "VSE Intensity", "vse_intensity", vm::setVseIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Extension Strength", "${cfg.vseStrength}%", cfg.vseStrength.toFloat(), 0f..100f, ViperEmerald, "slider_vse_strength") {
             vm.setVseStrength(it.roundToInt())
         }
@@ -225,7 +233,9 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
                 ModeChip(dev.label, cfg.dynamicSystemDevice == dev, ViperEmerald) { vm.setDynamicSystemDevice(dev) }
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+        IntensityModeRow(cfg.dynamicSystemIntensity, ViperEmerald, "Dynamic System Intensity", "dynsys_intensity", vm::setDynamicSystemIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Dynamic Bass", "${cfg.dynamicBassPct}%", cfg.dynamicBassPct.toFloat(), 0f..100f, ViperEmerald, "slider_dynamic_bass") {
             vm.setDynamicBassPct(it.roundToInt())
         }
@@ -243,6 +253,10 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
         onToggle = { en -> vm.setTube6n1jEnabled(en); vm.setAnalogXEnabled(en) }
     ) {
         SettingToggleRow("Tube Simulator (6N1J)", "Warm 2nd-order vacuum tube harmonic stage", cfg.tube6n1jEnabled, "switch_tube_6n1j", ViperAmber, vm::setTube6n1jEnabled)
+        if (cfg.tube6n1jEnabled) {
+            Spacer(modifier = Modifier.height(4.dp))
+            IntensityModeRow(cfg.tube6n1jIntensity, ViperAmber, "Tube 6N1J Warmth", "tube_intensity", vm::setTube6n1jIntensity)
+        }
         Spacer(modifier = Modifier.height(10.dp))
         SettingToggleRow("AnalogX Class-A Amp", "Rich warm Class-A analog saturation", cfg.analogXEnabled, "switch_analogx", ViperAmber, vm::setAnalogXEnabled)
         if (cfg.analogXEnabled) {
@@ -278,13 +292,13 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
             }
         }
     ) {
-        EnhancerToggleSlider("X-Bass", ce.xBassEnabled, ce.xBassLevel, ViperAmber, { e -> vm.updateClassicEnhancers { it.copy(xBassEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xBassLevel = v) } })
-        EnhancerToggleSlider("X-Wide", ce.xWideEnabled, ce.xWideLevel, ViperCyan, { e -> vm.updateClassicEnhancers { it.copy(xWideEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xWideLevel = v) } })
-        EnhancerToggleSlider("BBE Exciter", ce.bbeEnabled, ce.bbeLevel, ViperEmerald, { e -> vm.updateClassicEnhancers { it.copy(bbeEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bbeLevel = v) } })
-        EnhancerToggleSlider("BBE ViVA Spatializer", ce.bbeVivaEnabled, ce.bbeVivaLevel, ViperCyan, { e -> vm.updateClassicEnhancers { it.copy(bbeVivaEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bbeVivaLevel = v) } })
-        EnhancerToggleSlider("Crystalizer", ce.crystalizerEnabled, ce.crystalizerLevel, ViperEmerald, { e -> vm.updateClassicEnhancers { it.copy(crystalizerEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(crystalizerLevel = v) } })
-        EnhancerToggleSlider("AM3D Audio Enhancer", ce.am3dEnabled, ce.am3dLevel, ViperAmber, { e -> vm.updateClassicEnhancers { it.copy(am3dEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(am3dLevel = v) } })
-        EnhancerToggleSlider("Bongiovi DPS", ce.bongioviDpsEnabled, ce.bongioviLevel, ViperEmerald, { e -> vm.updateClassicEnhancers { it.copy(bongioviDpsEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bongioviLevel = v) } })
+        EnhancerToggleSlider("X-Bass", ce.xBassEnabled, ce.xBassLevel, ce.xBassIntensity, ViperAmber, "xbass", { e -> vm.updateClassicEnhancers { it.copy(xBassEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xBassLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(xBassIntensity = i) } }
+        EnhancerToggleSlider("X-Wide", ce.xWideEnabled, ce.xWideLevel, ce.xWideIntensity, ViperCyan, "xwide", { e -> vm.updateClassicEnhancers { it.copy(xWideEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xWideLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(xWideIntensity = i) } }
+        EnhancerToggleSlider("BBE Exciter", ce.bbeEnabled, ce.bbeLevel, ce.bbeIntensity, ViperEmerald, "bbe", { e -> vm.updateClassicEnhancers { it.copy(bbeEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bbeLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(bbeIntensity = i) } }
+        EnhancerToggleSlider("BBE ViVA Spatializer", ce.bbeVivaEnabled, ce.bbeVivaLevel, ce.bbeVivaIntensity, ViperCyan, "bbe_viva", { e -> vm.updateClassicEnhancers { it.copy(bbeVivaEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bbeVivaLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(bbeVivaIntensity = i) } }
+        EnhancerToggleSlider("Crystalizer", ce.crystalizerEnabled, ce.crystalizerLevel, ce.crystalizerIntensity, ViperEmerald, "crystalizer", { e -> vm.updateClassicEnhancers { it.copy(crystalizerEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(crystalizerLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(crystalizerIntensity = i) } }
+        EnhancerToggleSlider("AM3D Audio Enhancer", ce.am3dEnabled, ce.am3dLevel, ce.am3dIntensity, ViperAmber, "am3d", { e -> vm.updateClassicEnhancers { it.copy(am3dEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(am3dLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(am3dIntensity = i) } }
+        EnhancerToggleSlider("Bongiovi DPS", ce.bongioviDpsEnabled, ce.bongioviLevel, ce.bongioviIntensity, ViperEmerald, "bongiovi", { e -> vm.updateClassicEnhancers { it.copy(bongioviDpsEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(bongioviLevel = v) } }) { i -> vm.updateClassicEnhancers { it.copy(bongioviIntensity = i) } }
     }
 }
 
@@ -293,9 +307,12 @@ private fun EnhancerToggleSlider(
     label: String,
     enabled: Boolean,
     level: Int,
+    intensity: EffectIntensity,
     accent: androidx.compose.ui.graphics.Color,
+    tagPrefix: String,
     onToggle: (Boolean) -> Unit,
-    onLevel: (Int) -> Unit
+    onLevel: (Int) -> Unit,
+    onIntensity: (EffectIntensity) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp)) {
         Row(
@@ -307,6 +324,7 @@ private fun EnhancerToggleSlider(
             Switch(checked = enabled, onCheckedChange = onToggle, colors = studioSwitchColors(accent))
         }
         if (enabled) {
+            IntensityModeRow(intensity, accent, "$label Mode", "${tagPrefix}_intensity", onIntensity)
             LabeledStudioSlider("$label Intensity", "$level%", level.toFloat(), 0f..100f, accent, "slider_$label") {
                 onLevel(it.roundToInt())
             }
@@ -329,6 +347,8 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
         switchTag = "switch_field_surround",
         onToggle = { en -> vm.setVirtualizerEnabled(en); if (!en) vm.setVheEnabled(false) }
     ) {
+        IntensityModeRow(cfg.surroundIntensity, ViperCyan, "Surround & VHE Intensity", "surround_intensity", vm::setSurroundIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Field Surround Strength", "${cfg.stereoWidth}%", cfg.stereoWidth.toFloat(), 0f..100f, ViperCyan, "slider_stereo_width") {
             vm.setStereoWidth(it.roundToInt())
         }
@@ -359,6 +379,7 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
     ) {
         SettingToggleRow("Differential Surround (Haas)", "Creates ultra-wide 3D stereo image", cfg.differentialSurroundEnabled, "switch_haas", ViperEmerald, vm::setDifferentialSurroundEnabled)
         if (cfg.differentialSurroundEnabled) {
+            IntensityModeRow(cfg.differentialIntensity, ViperEmerald, "Haas Intensity", "haas_intensity", vm::setDifferentialIntensity)
             LabeledStudioSlider("Channel Delay", "${cfg.differentialDelayMs} ms", cfg.differentialDelayMs.toFloat(), 1f..20f, ViperEmerald, "slider_haas_ms") {
                 vm.setDifferentialDelayMs(it.roundToInt())
             }
@@ -366,6 +387,7 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
         Spacer(modifier = Modifier.height(8.dp))
         SettingToggleRow("3-Band Stereo Imager", "Independent width for Low, Mid & High bands", cfg.stereoImagerEnabled, "switch_imager", ViperCyan, vm::setStereoImagerEnabled)
         if (cfg.stereoImagerEnabled) {
+            IntensityModeRow(cfg.imagerIntensity, ViperCyan, "Imager Intensity", "imager_intensity", vm::setImagerIntensity)
             LabeledStudioSlider("Low Band Width", "${cfg.imagerLowWidth}%", cfg.imagerLowWidth.toFloat(), 0f..100f, ViperAmber, "slider_imager_low") {
                 vm.setImagerBands(it.roundToInt(), cfg.imagerMidWidth, cfg.imagerHighWidth)
             }
@@ -393,7 +415,9 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
                 ModeChip(space.label, cfg.reverbSpace == space, ViperCyan) { vm.setReverbSpace(space) }
             }
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(6.dp))
+        IntensityModeRow(cfg.reverbIntensity, ViperCyan, "Reverb Intensity", "reverb_intensity", vm::setReverbIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Room Size", "${cfg.reverbRoomSize}%", cfg.reverbRoomSize.toFloat(), 0f..100f, ViperCyan, "slider_rev_room") { vm.setReverbRoomSize(it.roundToInt()) }
         LabeledStudioSlider("Sound Field", "${cfg.reverbSoundField}%", cfg.reverbSoundField.toFloat(), 0f..100f, ViperCyan, "slider_rev_field") { vm.setReverbSoundField(it.roundToInt()) }
         LabeledStudioSlider("Damping Factor", "${cfg.reverbDamping}%", cfg.reverbDamping.toFloat(), 0f..100f, ViperCyan, "slider_rev_damp") { vm.setReverbDamping(it.roundToInt()) }
@@ -418,6 +442,8 @@ private fun SpatialAndModulationSection(uiState: ViperUiState, vm: ViperViewMode
             }
         }
         Spacer(modifier = Modifier.height(6.dp))
+        IntensityModeRow(cfg.modulationIntensity, ViperAmber, "Modulation Intensity", "modulation_intensity", vm::setModulationIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         Text(cfg.modulationEffect.description, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
         Spacer(modifier = Modifier.height(6.dp))
         LabeledStudioSlider("Modulation Depth", "${cfg.modulationDepth}%", cfg.modulationDepth.toFloat(), 0f..100f, ViperAmber, "slider_mod_depth") { vm.setModulationDepth(it.roundToInt()) }
@@ -463,6 +489,8 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
         badge = "5-BAND",
         onToggle = vm::setMbcEnabled
     ) {
+        IntensityModeRow(cfg.mbcIntensity, ViperAmber, "MBC Intensity", "mbc_intensity", vm::setMbcIntensity)
+        Spacer(modifier = Modifier.height(6.dp))
         cfg.mbcBands.forEachIndexed { idx, band ->
             Column(
                 modifier = Modifier
@@ -493,6 +521,8 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
         switchTag = "switch_fet",
         onToggle = { en -> vm.updateFetCompressor { it.copy(enabled = en) } }
     ) {
+        IntensityModeRow(cfg.fetIntensity, ViperCyan, "FET Intensity", "fet_intensity", vm::setFetIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Threshold", "${fet.thresholdDb.roundToInt()} dB", fet.thresholdDb, -36f..0f, ViperCyan, "slider_fet_th") { v -> vm.updateFetCompressor { it.copy(thresholdDb = v) } }
         LabeledStudioSlider("Ratio", String.format(Locale.US, "%.1f : 1", fet.ratio), fet.ratio, 1.5f..12f, ViperCyan, "slider_fet_rt") { v -> vm.updateFetCompressor { it.copy(ratio = v) } }
         LabeledStudioSlider("Attack", "${fet.attackMs.roundToInt()} ms", fet.attackMs, 1f..50f, ViperEmerald, "slider_fet_at") { v -> vm.updateFetCompressor { it.copy(attackMs = v) } }
@@ -521,6 +551,10 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
         }
         Spacer(modifier = Modifier.height(10.dp))
         SettingToggleRow("Speaker Optimization", "Dedicated anti-resonance clarity boost on phone stereo speakers", cfg.speakerOptimizationEnabled, "switch_speaker_opt", ViperAmber, vm::setSpeakerOptimization)
+        if (cfg.speakerOptimizationEnabled) {
+            Spacer(modifier = Modifier.height(4.dp))
+            IntensityModeRow(cfg.speakerOptIntensity, ViperAmber, "Speaker Opt Intensity", "speaker_opt_intensity", vm::setSpeakerOptIntensity)
+        }
     }
 
     // 5. Master Gate / Output Limiter & L/R Channel Panning
@@ -537,6 +571,8 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
             if (!en) vm.setChannelPan(0f)
         }
     ) {
+        IntensityModeRow(cfg.masterGateIntensity, ViperAmber, "Master Gate Punch", "master_gate_intensity", vm::setMasterGateIntensity)
+        Spacer(modifier = Modifier.height(4.dp))
         LabeledStudioSlider("Output Volume Gain", String.format(Locale.US, "%+.1f dB", cfg.outputGainDb), cfg.outputGainDb, -12f..10f, ViperEmerald, "slider_output_gain") {
             if (!cfg.loudnessEnabled) vm.setLoudnessEnabled(true)
             vm.setOutputGainDb(it)
