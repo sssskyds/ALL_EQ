@@ -368,6 +368,7 @@ class DspRepository(private val context: Context) {
         presets.forEach { p ->
             put(JSONObject().apply {
                 put("id", p.id); put("name", p.name); put("subtitle", p.subtitle)
+                put("eqMode", p.eqMode.name)
                 put("bandGains", JSONArray().apply { p.bandGains.forEach { put(it.toDouble()) } })
                 put("bassEnabled", p.bassEnabled); put("bassMode", p.bassMode.name); put("bassStrength", p.bassStrength)
                 put("virtualizerEnabled", p.virtualizerEnabled); put("stereoWidth", p.stereoWidth); put("clarityBoost", p.clarityBoost)
@@ -379,28 +380,38 @@ class DspRepository(private val context: Context) {
 
     private fun parsePresets(json: String): List<SoundPreset> = runCatching {
         val arr = JSONArray(json)
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            val bArr = o.optJSONArray("bandGains")
-            val bands = if (bArr != null && bArr.length() == 10) List(10) { bArr.optDouble(it, 0.0).toFloat() } else PresetCatalog.flatBands10
-            SoundPreset(
-                id = o.getString("id"),
-                name = o.getString("name"),
-                subtitle = o.optString("subtitle", "Custom user curve"),
-                category = PresetCategory.CUSTOM,
-                bandGains = bands,
-                bassEnabled = o.optBoolean("bassEnabled"),
-                bassMode = runCatching { BassMode.valueOf(o.optString("bassMode")) }.getOrDefault(BassMode.NATURAL),
-                bassStrength = o.optInt("bassStrength", 35),
-                virtualizerEnabled = o.optBoolean("virtualizerEnabled"),
-                stereoWidth = o.optInt("stereoWidth", 30),
-                clarityBoost = o.optInt("clarityBoost", 20),
-                loudnessEnabled = o.optBoolean("loudnessEnabled"),
-                outputGainDb = o.optDouble("outputGainDb", 0.0).toFloat(),
-                reverbEnabled = o.optBoolean("reverbEnabled"),
-                reverbSpace = runCatching { ReverbSpace.valueOf(o.optString("reverbSpace")) }.getOrDefault(ReverbSpace.NONE),
-                isCustom = true
-            )
+        (0 until arr.length()).mapNotNull { i ->
+            runCatching {
+                val o = arr.getJSONObject(i)
+                val eqMode = runCatching { EqMode.valueOf(o.optString("eqMode")) }.getOrDefault(EqMode.FIR_10)
+                val bArr = o.optJSONArray("bandGains")
+                val bands = if (bArr != null && bArr.length() == eqMode.bandCount) {
+                    List(eqMode.bandCount) { bArr.optDouble(it, 0.0).toFloat() }
+                } else if (bArr != null && bArr.length() == 10) {
+                    List(10) { bArr.optDouble(it, 0.0).toFloat() }
+                } else {
+                    List(eqMode.bandCount) { 0f }
+                }
+                SoundPreset(
+                    id = o.getString("id"),
+                    name = o.getString("name"),
+                    subtitle = o.optString("subtitle", "Custom user curve"),
+                    category = PresetCategory.CUSTOM,
+                    eqMode = if (bands.size == eqMode.bandCount) eqMode else EqMode.FIR_10,
+                    bandGains = bands,
+                    bassEnabled = o.optBoolean("bassEnabled"),
+                    bassMode = runCatching { BassMode.valueOf(o.optString("bassMode")) }.getOrDefault(BassMode.NATURAL),
+                    bassStrength = o.optInt("bassStrength", 35),
+                    virtualizerEnabled = o.optBoolean("virtualizerEnabled"),
+                    stereoWidth = o.optInt("stereoWidth", 30),
+                    clarityBoost = o.optInt("clarityBoost", 20),
+                    loudnessEnabled = o.optBoolean("loudnessEnabled"),
+                    outputGainDb = o.optDouble("outputGainDb", 0.0).toFloat(),
+                    reverbEnabled = o.optBoolean("reverbEnabled"),
+                    reverbSpace = runCatching { ReverbSpace.valueOf(o.optString("reverbSpace")) }.getOrDefault(ReverbSpace.NONE),
+                    isCustom = true
+                )
+            }.getOrNull()
         }
     }.getOrDefault(emptyList())
 
@@ -415,11 +426,13 @@ class DspRepository(private val context: Context) {
 
     private fun parseDdcs(json: String): List<DdcProfile> = runCatching {
         val arr = JSONArray(json)
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            val cArr = o.optJSONArray("curve")
-            val curve = if (cArr != null && cArr.length() == 10) List(10) { cArr.optDouble(it, 0.0).toFloat() } else PresetCatalog.flatBands10
-            DdcProfile(o.getString("id"), o.getString("modelName"), o.optString("brand", "Custom"), o.optString("desc", ""), curve, isCustom = true)
+        (0 until arr.length()).mapNotNull { i ->
+            runCatching {
+                val o = arr.getJSONObject(i)
+                val cArr = o.optJSONArray("curve")
+                val curve = if (cArr != null && cArr.length() == 10) List(10) { cArr.optDouble(it, 0.0).toFloat() } else PresetCatalog.flatBands10
+                DdcProfile(o.getString("id"), o.getString("modelName"), o.optString("brand", "Custom"), o.optString("desc", ""), curve, isCustom = true)
+            }.getOrNull()
         }
     }.getOrDefault(emptyList())
 
@@ -435,11 +448,13 @@ class DspRepository(private val context: Context) {
 
     private fun parseConvolvers(json: String): List<ConvolverPreset> = runCatching {
         val arr = JSONArray(json)
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            val sArr = o.optJSONArray("sig")
-            val sig = if (sArr != null && sArr.length() == 10) List(10) { sArr.optDouble(it, 0.0).toFloat() } else PresetCatalog.flatBands10
-            ConvolverPreset(o.getString("id"), o.getString("name"), o.optString("sub", "Imported IRS"), o.optInt("ch", 2), true, o.optString("path").ifBlank { null }, sig)
+        (0 until arr.length()).mapNotNull { i ->
+            runCatching {
+                val o = arr.getJSONObject(i)
+                val sArr = o.optJSONArray("sig")
+                val sig = if (sArr != null && sArr.length() == 10) List(10) { sArr.optDouble(it, 0.0).toFloat() } else PresetCatalog.flatBands10
+                ConvolverPreset(o.getString("id"), o.getString("name"), o.optString("sub", "Imported IRS"), o.optInt("ch", 2), true, o.optString("path").ifBlank { null }, sig)
+            }.getOrNull()
         }
     }.getOrDefault(emptyList())
 
@@ -453,9 +468,11 @@ class DspRepository(private val context: Context) {
 
     private fun parsePerAppRules(json: String): List<PerAppProfileRule> = runCatching {
         val arr = JSONArray(json)
-        List(arr.length()) { i ->
-            val o = arr.getJSONObject(i)
-            PerAppProfileRule(o.getString("id"), o.getString("label"), o.getString("pkg"), o.getString("preset"))
+        (0 until arr.length()).mapNotNull { i ->
+            runCatching {
+                val o = arr.getJSONObject(i)
+                PerAppProfileRule(o.getString("id"), o.getString("label"), o.getString("pkg"), o.getString("preset"))
+            }.getOrNull()
         }
     }.getOrDefault(PresetCatalog.defaultPerAppRules)
 

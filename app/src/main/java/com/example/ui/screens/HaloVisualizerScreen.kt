@@ -40,7 +40,9 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -51,6 +53,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.model.HaloPalette
 import com.example.model.HaloPatternMode
 import com.example.ui.ViperUiState
@@ -85,6 +90,17 @@ fun HaloVisualizerScreen(
     val cfg = uiState.haloRgbConfig
     val tel = uiState.haloTelemetry
     val accent = Color(tel.activeRgbHex)
+    val lifecycleOwner = LocalLifecycleOwner.current
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshHaloPermissions()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var pendingPulseTest by remember { mutableStateOf(false) }
 
@@ -294,6 +310,17 @@ fun HaloVisualizerScreen(
                     }
                 )
 
+                if (tel.vivoLightServiceDetected) {
+                    SettingToggleRow(
+                        title = "Legacy vivo_light_service Hardware Bridge",
+                        description = "Optional direct Binder LED mirror for Vivo/iQOO ROM builds with public service access.",
+                        checked = cfg.hardwareDynamicLightSync,
+                        testTag = "switch_vivo_light_bridge",
+                        accentColor = ViperAmber,
+                        onCheckedChange = { en -> viewModel.updateHaloConfig { it.copy(hardwareDynamicLightSync = en) } }
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -401,6 +428,7 @@ fun HaloVisualizerScreen(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(10.dp))
                                 .clickable { viewModel.updateHaloConfig { it.copy(palette = pal) } }
+                                .minimumInteractiveComponentSize()
                                 .testTag("halo_palette_${pal.name.lowercase()}"),
                             shape = RoundedCornerShape(10.dp),
                             color = if (selected) ViperPanel else ViperSlot,

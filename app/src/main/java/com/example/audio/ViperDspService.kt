@@ -30,10 +30,14 @@ object ViperEngineHolder {
         }
     }
 
-    fun getHybridPlayer(): HybridAudioPlayer {
-        return hybridPlayer ?: synchronized(this) {
-            hybridPlayer ?: HybridAudioPlayer().also { hybridPlayer = it }
+    fun getHybridPlayer(context: Context? = null): HybridAudioPlayer {
+        val player = hybridPlayer ?: synchronized(this) {
+            hybridPlayer ?: HybridAudioPlayer(context?.applicationContext).also { hybridPlayer = it }
         }
+        if (context != null) {
+            player.attachContext(context)
+        }
+        return player
     }
 
     fun getIqooLightController(context: Context): IqooDynamicLightController {
@@ -68,10 +72,8 @@ class ViperDspService : Service() {
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, ViperDspService::class.java).apply {
-                action = ACTION_STOP
-            }
-            context.startService(intent)
+            // Safe from both foreground and background without triggering BackgroundServiceStartNotAllowedException
+            context.stopService(Intent(context, ViperDspService::class.java))
         }
     }
 
@@ -81,13 +83,17 @@ class ViperDspService : Service() {
         val engine = ViperEngineHolder.getEngine(applicationContext)
         when (intent?.action) {
             ACTION_STOP -> {
+                ViperEngineHolder.getIqooLightController(applicationContext).cancelBeatNotification()
+                ViperEngineHolder.getHybridPlayer(applicationContext).stop {
+                    engine.setLocalPcmBusActive(false)
+                }
                 engine.updateForegroundServiceStatus(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
                 return START_NOT_STICKY
             }
-            else -> {
-                val presetName = intent?.getStringExtra(EXTRA_PRESET_NAME) ?: "ViPER DSP"
+            ACTION_START -> {
+                val presetName = intent.getStringExtra(EXTRA_PRESET_NAME) ?: "ViPER DSP"
                 createChannel()
                 val notification = buildNotification(presetName)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -101,8 +107,11 @@ class ViperDspService : Service() {
                 }
                 engine.updateForegroundServiceStatus(true)
             }
+            else -> {
+                stopSelf()
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     override fun onDestroy() {
@@ -147,7 +156,7 @@ class ViperDspService : Service() {
         )
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.mipmap.ic_launcher)
+            .setSmallIcon(R.drawable.ic_viper_notification)
             .setContentTitle(getString(R.string.service_notification_title))
             .setContentText("Active profile: $presetName")
             .setOngoing(true)

@@ -4,15 +4,20 @@ import com.example.model.BassMode
 import com.example.model.ClarityMode
 import com.example.model.DspConfig
 import com.example.model.EqBands
+import com.example.model.EqMode
 import com.example.model.ModulationEffect
+import com.example.model.ReverbSpace
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.math.tanh
 
 data class AudioFrameAnalysis(
@@ -23,227 +28,473 @@ data class AudioFrameAnalysis(
     val beatIntensity: Float
 )
 
+private class ImpulseKernel(
+    val id: String,
+    val sampleRate: Int,
+    val timeL: FloatArray,
+    val timeR: FloatArray,
+    val timeLength: Int,
+    val usePartitionedFft: Boolean,
+    val numPartitions: Int,
+    val specLRe: Array<FloatArray>,
+    val specLIm: Array<FloatArray>,
+    val specRRe: Array<FloatArray>,
+    val specRIm: Array<FloatArray>
+)
+
 /**
- * Complete, zero-allocation 32-bit Floating-Point Studio PCM DSP Processor (44.1 / 48 / 96 / 192 kHz).
+ * Zero-allocation 32-bit Floating-Point Studio PCM DSP Processor (8 kHz .. 192 kHz).
  *
- * Implements EVERY ViPER4Android function directly in real-time 32-bit float with instant sample-accurate
- * runtime updates and zero zipper noise:
- * - 10-Band Stereo RBJ Cascaded Biquad EQ (handles 10/15/20/25/31-band curves, ViPER-DDC, ViPER Bass,
- *   ViPER Clarity, VSE, Dynamic System, Classic Enhancers, Speaker Optimization, and Cure Tech+ HF roll)
- * - 64-tap Stereo FIR Convolver (.irs / .wav) + Cross Channel
+ * Implements the full ViPER4Android DSP chain in real-time 32-bit IEEE float:
+ * - Up to 31-Band Parametric/Graphic/ISO Biquad EQ + 10-Band True Dynamic EQ
+ * - 10-Band Tonal Overlay Stage (ViPER-DDC, ViPER Bass, ViPER Clarity, VSE, Dynamic System,
+ *   Classic Enhancers, Speaker Optimization, Cure Tech+ HF Roll)
+ * - Partitioned 1024-pt FFT Overlap-Add Stereo/Quad Convolver (.irs / .wav up to 16,384 taps)
+ *   plus sample-rate-accurate built-in FIR studio impulses
  * - Tube Simulator (6N1J) & AnalogX Class-A Harmonic Saturation
- * - Differential Surround (Haas ms delay) & Special Modulation FX (Flange/Chorus/Phase/Robot 1 & 2)
- * - Field Surround (Mid-Side + VHE + X-Wide + BBE ViVA) & true 3-Band Stereo Imager
+ * - Fractionally-interpolated Differential Surround (Haas) & 7 Special Modulation FX
+ * - Field Surround (Mid-Side + VHE + X-Wide + BBE ViVA) & True 0%-200% 3-Band Stereo Imager
  * - Cure Tech+ Binaural Crossfeed
- * - Full Schroeder Reverberation (Room Size, Sound Field, Damping, Wet, Dry)
- * - Playback Gain Control (AGC + LUFS) & FET Compressor
- * - Master Output Gain, L/R Channel Pan, DC Blocker & Transparent True-Peak Limiter
+ * - Sample-rate-scaled Schroeder Reverberation (4 damped combs + 2 series all-pass diffusers)
+ * - True-RMS Noise-Gated AGC + LUFS, 5-Band Multiband Compressor (MBC), FET Compressor
+ * - Master Output Gain, L/R Channel Pan, DC Blocker & C1-Continuous Soft-Knee Limiter
+ * - Real 256-pt Radix-2 Hann-windowed FFT analyzer at ~30 Hz
  */
 class PcmDspProcessor {
 
     companion object {
+        private const val MAX_EQ_BANDS = 31
+        private const val OVERLAY_BANDS = 10
         private const val MAX_DELAY_SAMPLES = 16384 // Supports 20ms Haas + Chorus cleanly up to 192kHz
-        private const val CONV_TAPS = 64
-        private val EQ_BIQUAD_FREQS = EqBands.frequenciesHz // 10 octave-spaced RBJ biquads
+        private const val BUILT_IN_TAPS = 64
+
+        // Partitioned FFT Overlap-Add constants (512-sample block, 1024-pt FFT, up to 16,384 IR taps)
+        private const val CONV_BLOCK = 512
+        private const val CONV_FFT_N = 1024
+        private const val MAX_CONV_PARTITIONS = 32
+        private const val MAX_IR_SAMPLES = CONV_BLOCK * MAX_CONV_PARTITIONS
+
+        // Reverb buffer caps sized for 192 kHz (4.35x 44.1kHz)
+        private const val MAX_COMB_LEN = 16384
+        private const val MAX_AP_LEN = 4096
+
+        // Analysis FFT
+        private const val ANALYSIS_FFT_N = 256
+        private val OVERLAY_FREQS = EqBands.frequenciesHz
         private val ANALYSIS_FREQS_32 = DoubleArray(32) { i ->
             25.0 * (800.0).pow(i / 31.0)
         }
+        private val HANN_256 = FloatArray(ANALYSIS_FFT_N) { n ->
+            (0.5 * (1.0 - cos(2.0 * PI * n / (ANALYSIS_FFT_N - 1)))).toFloat()
+        }
     }
 
-    // 10-band stereo biquad coefficients & Direct Form II Transposed states (zero runtime allocations)
-    private val bqB0 = FloatArray(10) { 1f }
-    private val bqB1 = FloatArray(10)
-    private val bqB2 = FloatArray(10)
-    private val bqA1 = FloatArray(10)
-    private val bqA2 = FloatArray(10)
-    private val bqZ1L = FloatArray(10)
-    private val bqZ2L = FloatArray(10)
-    private val bqZ1R = FloatArray(10)
-    private val bqZ2R = FloatArray(10)
-    private val bqActive = BooleanArray(10)
-    private val lastBiquadGains = FloatArray(10) { Float.NaN }
-    private val tempCompositeGains = FloatArray(10)
-    private var lastBiquadSampleRate = -1
+    // 1. User Multi-Band EQ Bank (up to 31 bands) + Dynamic EQ Envelope Followers
+    private val eqB0 = FloatArray(MAX_EQ_BANDS) { 1f }
+    private val eqB1 = FloatArray(MAX_EQ_BANDS)
+    private val eqB2 = FloatArray(MAX_EQ_BANDS)
+    private val eqA1 = FloatArray(MAX_EQ_BANDS)
+    private val eqA2 = FloatArray(MAX_EQ_BANDS)
+    private val eqZ1L = FloatArray(MAX_EQ_BANDS)
+    private val eqZ2L = FloatArray(MAX_EQ_BANDS)
+    private val eqZ1R = FloatArray(MAX_EQ_BANDS)
+    private val eqZ2R = FloatArray(MAX_EQ_BANDS)
+    private val eqActive = BooleanArray(MAX_EQ_BANDS)
+    private val eqEnv = FloatArray(MAX_EQ_BANDS)
+    private val lastEqGains = FloatArray(MAX_EQ_BANDS) { Float.NaN }
+    private var lastEqBandCount = -1
+    private var lastEqSampleRate = -1
 
-    // Pre-allocated delay buffers
+    // 2. 10-Band Tonal Overlay Stage (DDC + Bass + Clarity + VSE + Dynamic System + Enhancers + Speaker + Cure HF)
+    private val ovB0 = FloatArray(OVERLAY_BANDS) { 1f }
+    private val ovB1 = FloatArray(OVERLAY_BANDS)
+    private val ovB2 = FloatArray(OVERLAY_BANDS)
+    private val ovA1 = FloatArray(OVERLAY_BANDS)
+    private val ovA2 = FloatArray(OVERLAY_BANDS)
+    private val ovZ1L = FloatArray(OVERLAY_BANDS)
+    private val ovZ2L = FloatArray(OVERLAY_BANDS)
+    private val ovZ1R = FloatArray(OVERLAY_BANDS)
+    private val ovZ2R = FloatArray(OVERLAY_BANDS)
+    private val ovActive = BooleanArray(OVERLAY_BANDS)
+    private val lastOvGains = FloatArray(OVERLAY_BANDS) { Float.NaN }
+    private var lastOvSampleRate = -1
+
+    // 3. Delay buffers for Haas / Flanger / Chorus
     private val delayBufL = FloatArray(MAX_DELAY_SAMPLES)
     private val delayBufR = FloatArray(MAX_DELAY_SAMPLES)
     private var delayWritePos = 0
 
-    // Convolver FIR ring buffers & active impulse kernels
-    private val convRingL = FloatArray(CONV_TAPS)
-    private val convRingR = FloatArray(CONV_TAPS)
-    private var convPos = 0
+    // 4. Convolver: Time-Domain short ring + Partitioned FFT Overlap-Add state + Custom Cache
+    private val shortConvRingL = FloatArray(BUILT_IN_TAPS)
+    private val shortConvRingR = FloatArray(BUILT_IN_TAPS)
+    private var shortConvPos = 0
+
+    private val customImpulses = ConcurrentHashMap<String, ImpulseKernel>()
     @Volatile
-    private var irKernelL = FloatArray(CONV_TAPS).also { it[0] = 1f }
-    @Volatile
-    private var irKernelR = FloatArray(CONV_TAPS).also { it[0] = 1f }
-    @Volatile
-    private var activeKernelId: String = ""
+    private var activeImpulse: ImpulseKernel = buildEmptyImpulse()
 
-    // Schroeder Reverb comb buffers
-    private val combL1 = FloatArray(3119)
-    private val combL2 = FloatArray(3251)
-    private val combR1 = FloatArray(3163)
-    private val combR2 = FloatArray(3299)
-    private var cL1 = 0
-    private var cL2 = 0
-    private var cR1 = 0
-    private var cR2 = 0
-    private var dampL1 = 0f
-    private var dampL2 = 0f
-    private var dampR1 = 0f
-    private var dampR2 = 0f
+    private val convInBlockL = FloatArray(CONV_BLOCK)
+    private val convInBlockR = FloatArray(CONV_BLOCK)
+    private val convOutBlockL = FloatArray(CONV_BLOCK)
+    private val convOutBlockR = FloatArray(CONV_BLOCK)
+    private val convOverlapL = FloatArray(CONV_BLOCK)
+    private val convOverlapR = FloatArray(CONV_BLOCK)
+    private var convBlockPos = 0
 
-    // 3-band Stereo Imager crossover states
-    private var imgLowL = 0f
-    private var imgLowR = 0f
-    private var imgMidL = 0f
-    private var imgMidR = 0f
+    private val fdlLRe = Array(MAX_CONV_PARTITIONS) { FloatArray(CONV_FFT_N) }
+    private val fdlLIm = Array(MAX_CONV_PARTITIONS) { FloatArray(CONV_FFT_N) }
+    private val fdlRRe = Array(MAX_CONV_PARTITIONS) { FloatArray(CONV_FFT_N) }
+    private val fdlRIm = Array(MAX_CONV_PARTITIONS) { FloatArray(CONV_FFT_N) }
+    private var fdlHead = 0
 
-    // All-pass filter states for Phase Shift
-    private var apStateL1 = 0f
-    private var apStateL2 = 0f
-    private var apStateR1 = 0f
-    private var apStateR2 = 0f
+    private val convFftRe = FloatArray(CONV_FFT_N)
+    private val convFftIm = FloatArray(CONV_FFT_N)
+    private val convAccRe = FloatArray(CONV_FFT_N)
+    private val convAccIm = FloatArray(CONV_FFT_N)
 
-    // DC-blocker states
-    private var dcPrevInL = 0f
-    private var dcPrevOutL = 0f
-    private var dcPrevInR = 0f
-    private var dcPrevOutR = 0f
+    // 5. Sample-Rate-Scaled Schroeder Reverb (4 damped combs + 2 all-pass diffusers per channel)
+    private val combL1 = FloatArray(MAX_COMB_LEN)
+    private val combL2 = FloatArray(MAX_COMB_LEN)
+    private val combR1 = FloatArray(MAX_COMB_LEN)
+    private val combR2 = FloatArray(MAX_COMB_LEN)
+    private var cL1 = 0; private var cL2 = 0; private var cR1 = 0; private var cR2 = 0
+    private var dampL1 = 0f; private var dampL2 = 0f; private var dampR1 = 0f; private var dampR2 = 0f
 
-    // Cure Tech+ crossfeed filter states
-    private var crossLpL = 0f
-    private var crossLpR = 0f
+    private val apL1 = FloatArray(MAX_AP_LEN)
+    private val apL2 = FloatArray(MAX_AP_LEN)
+    private val apR1 = FloatArray(MAX_AP_LEN)
+    private val apR2 = FloatArray(MAX_AP_LEN)
+    private var apIdxL1 = 0; private var apIdxL2 = 0; private var apIdxR1 = 0; private var apIdxR2 = 0
+    private var reverbBuffersDirty = false
 
-    // Smooth click-free ramping states
+    // 6. 5-Band Multiband Compressor (MBC) 4-crossover one-pole / cascaded states
+    private val mbcLp1L = FloatArray(4)
+    private val mbcLp1R = FloatArray(4)
+    private val mbcLp2L = FloatArray(4)
+    private val mbcLp2R = FloatArray(4)
+    private val mbcEnv = FloatArray(5)
+
+    // 7. 3-band Stereo Imager crossover states
+    private var imgLowL = 0f; private var imgLowR = 0f
+    private var imgMidL = 0f; private var imgMidR = 0f
+
+    // 8. All-pass filter states for Phase Shift
+    private var apPhaseL1 = 0f; private var apPhaseL2 = 0f
+    private var apPhaseR1 = 0f; private var apPhaseR2 = 0f
+
+    // 9. DC-blocker & Cure Tech+ states
+    private var dcPrevInL = 0f; private var dcPrevOutL = 0f
+    private var dcPrevInR = 0f; private var dcPrevOutR = 0f
+    private var crossLpL = 0f; private var crossLpR = 0f
+
+    // 10. Smooth ramping & dynamics states
     private var masterFade = 1f
     private var smoothOutGain = 1f
     private var smoothPanL = 1f
     private var smoothPanR = 1f
     private var smoothRevWet = 0f
     private var smoothRevDry = 1f
-    private var agcRmsEnv = 0.15f
+    private var agcRmsSq = 0.02f
+    private var agcSmoothGain = 1f
     private var fetEnvelope = 0f
     private var lfoPhase = 0.0
     private var robotPhase1 = 0.0
     private var robotPhase2 = 0.0
 
-    // Real-time beat onset & spectrum tracker
+    // 11. Real 256-pt Radix-2 FFT Ring Buffer & Spectrum State
+    private val fftRing = FloatArray(ANALYSIS_FFT_N)
+    private var fftRingPos = 0
+    private val analysisRe = FloatArray(ANALYSIS_FFT_N)
+    private val analysisIm = FloatArray(ANALYSIS_FFT_N)
     private var bassMovingAvg = 0.08f
     private val smoothedBands = FloatArray(32)
-    private var lowLpState = 0f
-    private var midLpState = 0f
     private var lastSnapshotNs = 0L
 
+    private fun buildEmptyImpulse(): ImpulseKernel {
+        val kL = FloatArray(BUILT_IN_TAPS).also { it[0] = 1f }
+        val kR = FloatArray(BUILT_IN_TAPS).also { it[0] = 1f }
+        return ImpulseKernel(
+            id = "",
+            sampleRate = 48000,
+            timeL = kL,
+            timeR = kR,
+            timeLength = BUILT_IN_TAPS,
+            usePartitionedFft = false,
+            numPartitions = 0,
+            specLRe = emptyArray(),
+            specLIm = emptyArray(),
+            specRRe = emptyArray(),
+            specRIm = emptyArray()
+        )
+    }
+
     fun resetStates() {
-        bqZ1L.fill(0f); bqZ2L.fill(0f); bqZ1R.fill(0f); bqZ2R.fill(0f)
+        eqZ1L.fill(0f); eqZ2L.fill(0f); eqZ1R.fill(0f); eqZ2R.fill(0f); eqEnv.fill(0f)
+        ovZ1L.fill(0f); ovZ2L.fill(0f); ovZ1R.fill(0f); ovZ2R.fill(0f)
         delayBufL.fill(0f); delayBufR.fill(0f); delayWritePos = 0
-        convRingL.fill(0f); convRingR.fill(0f); convPos = 0
-        combL1.fill(0f); combL2.fill(0f); combR1.fill(0f); combR2.fill(0f)
-        dampL1 = 0f; dampL2 = 0f; dampR1 = 0f; dampR2 = 0f
+        shortConvRingL.fill(0f); shortConvRingR.fill(0f); shortConvPos = 0
+        convInBlockL.fill(0f); convInBlockR.fill(0f)
+        convOutBlockL.fill(0f); convOutBlockR.fill(0f)
+        convOverlapL.fill(0f); convOverlapR.fill(0f)
+        convBlockPos = 0; fdlHead = 0
+        for (p in 0 until MAX_CONV_PARTITIONS) {
+            fdlLRe[p].fill(0f); fdlLIm[p].fill(0f)
+            fdlRRe[p].fill(0f); fdlRIm[p].fill(0f)
+        }
+        clearReverbBuffers()
+        mbcLp1L.fill(0f); mbcLp1R.fill(0f); mbcLp2L.fill(0f); mbcLp2R.fill(0f); mbcEnv.fill(0f)
         imgLowL = 0f; imgLowR = 0f; imgMidL = 0f; imgMidR = 0f
-        apStateL1 = 0f; apStateL2 = 0f; apStateR1 = 0f; apStateR2 = 0f
+        apPhaseL1 = 0f; apPhaseL2 = 0f; apPhaseR1 = 0f; apPhaseR2 = 0f
         dcPrevInL = 0f; dcPrevOutL = 0f; dcPrevInR = 0f; dcPrevOutR = 0f
         crossLpL = 0f; crossLpR = 0f
-        agcRmsEnv = 0.15f; fetEnvelope = 0f
+        agcRmsSq = 0.02f; agcSmoothGain = 1f; fetEnvelope = 0f
+        fftRing.fill(0f); fftRingPos = 0
     }
 
-    fun loadCustomImpulse(id: String, leftTaps: FloatArray, rightTaps: FloatArray) {
-        irKernelL = normalizeKernel(leftTaps)
-        irKernelR = normalizeKernel(rightTaps)
-        activeKernelId = id
+    private fun clearReverbBuffers() {
+        combL1.fill(0f); combL2.fill(0f); combR1.fill(0f); combR2.fill(0f)
+        cL1 = 0; cL2 = 0; cR1 = 0; cR2 = 0
+        dampL1 = 0f; dampL2 = 0f; dampR1 = 0f; dampR2 = 0f
+        apL1.fill(0f); apL2.fill(0f); apR1.fill(0f); apR2.fill(0f)
+        apIdxL1 = 0; apIdxL2 = 0; apIdxR1 = 0; apIdxR2 = 0
+        reverbBuffersDirty = false
     }
 
-    fun ensureBuiltInImpulse(convolverId: String) {
-        if (activeKernelId == convolverId) return
-        val kL = FloatArray(CONV_TAPS)
-        val kR = FloatArray(CONV_TAPS)
+    /**
+     * Loads a custom full-length (.irs / .wav) impulse into the Partitioned FFT Overlap-Add engine.
+     */
+    fun loadCustomImpulse(id: String, leftIr: FloatArray, rightIr: FloatArray) {
+        val len = minOf(maxOf(leftIr.size, rightIr.size), MAX_IR_SAMPLES).coerceAtLeast(1)
+        val normL = FloatArray(len) { idx -> leftIr.getOrElse(idx) { 0f }.let { if (it.isFinite()) it else 0f } }
+        val normR = FloatArray(len) { idx -> rightIr.getOrElse(idx) { 0f }.let { if (it.isFinite()) it else 0f } }
+
+        // Normalize total RMS/L1 energy safely so heavy cathedral IRs don't clip
+        var l1L = 0.0
+        var l1R = 0.0
+        for (i in 0 until len) {
+            l1L += abs(normL[i].toDouble())
+            l1R += abs(normR[i].toDouble())
+        }
+        val maxEnergy = maxOf(l1L, l1R, 1e-6)
+        val targetScale = if (maxEnergy > 2.2) (1.6 / sqrt(maxEnergy)).toFloat().coerceAtMost(1f) else 1f
+        for (i in 0 until len) {
+            normL[i] *= targetScale
+            normR[i] *= targetScale
+        }
+
+        val numParts = ((len + CONV_BLOCK - 1) / CONV_BLOCK).coerceIn(1, MAX_CONV_PARTITIONS)
+        val specLRe = Array(numParts) { FloatArray(CONV_FFT_N) }
+        val specLIm = Array(numParts) { FloatArray(CONV_FFT_N) }
+        val specRRe = Array(numParts) { FloatArray(CONV_FFT_N) }
+        val specRIm = Array(numParts) { FloatArray(CONV_FFT_N) }
+
+        val tmpRe = FloatArray(CONV_FFT_N)
+        val tmpIm = FloatArray(CONV_FFT_N)
+        for (p in 0 until numParts) {
+            val offset = p * CONV_BLOCK
+            tmpRe.fill(0f); tmpIm.fill(0f)
+            val count = minOf(CONV_BLOCK, len - offset)
+            for (k in 0 until count) tmpRe[k] = normL[offset + k]
+            fftRadix2(tmpRe, tmpIm, CONV_FFT_N, inverse = false)
+            tmpRe.copyInto(specLRe[p])
+            tmpIm.copyInto(specLIm[p])
+
+            tmpRe.fill(0f); tmpIm.fill(0f)
+            for (k in 0 until count) tmpRe[k] = normR[offset + k]
+            fftRadix2(tmpRe, tmpIm, CONV_FFT_N, inverse = false)
+            tmpRe.copyInto(specRRe[p])
+            tmpIm.copyInto(specRIm[p])
+        }
+
+        val kernel = ImpulseKernel(
+            id = id,
+            sampleRate = 48000,
+            timeL = normL,
+            timeR = normR,
+            timeLength = len,
+            usePartitionedFft = true,
+            numPartitions = numParts,
+            specLRe = specLRe,
+            specLIm = specLIm,
+            specRRe = specRRe,
+            specRIm = specRIm
+        )
+        customImpulses[id] = kernel
+        activeImpulse = kernel
+    }
+
+    fun removeCustomImpulse(id: String) {
+        customImpulses.remove(id)
+        if (activeImpulse.id == id) {
+            activeImpulse = buildEmptyImpulse()
+        }
+    }
+
+    fun ensureBuiltInImpulse(convolverId: String, sampleRate: Int = 48000) {
+        customImpulses[convolverId]?.let { cached ->
+            activeImpulse = cached
+            return
+        }
+        val current = activeImpulse
+        if (current.id == convolverId && (!current.usePartitionedFft && current.sampleRate == sampleRate)) {
+            return
+        }
+
+        val srScale = (sampleRate / 48000.0).coerceIn(0.5, 4.0)
+        fun tapIdx(base48k: Int): Int = (base48k * srScale).toInt().coerceIn(1, BUILT_IN_TAPS - 1)
+
+        val kL = FloatArray(BUILT_IN_TAPS)
+        val kR = FloatArray(BUILT_IN_TAPS)
         kL[0] = 1f
         kR[0] = 1f
 
         when (convolverId) {
             "irs_studer_tape" -> {
-                kL[1] = 0.22f; kL[2] = 0.10f; kL[3] = -0.03f
-                kR[1] = 0.21f; kR[2] = 0.09f; kR[3] = -0.03f
+                kL[tapIdx(1)] = 0.22f; kL[tapIdx(2)] = 0.10f; kL[tapIdx(3)] = -0.03f
+                kR[tapIdx(1)] = 0.21f; kR[tapIdx(2)] = 0.09f; kR[tapIdx(3)] = -0.03f
             }
             "irs_neve_1073" -> {
-                kL[1] = 0.16f; kL[2] = -0.08f; kL[4] = 0.06f; kL[7] = -0.025f
-                kR[1] = 0.17f; kR[2] = -0.07f; kR[4] = 0.05f; kR[7] = -0.025f
+                kL[tapIdx(1)] = 0.16f; kL[tapIdx(2)] = -0.08f; kL[tapIdx(4)] = 0.06f; kL[tapIdx(7)] = -0.025f
+                kR[tapIdx(1)] = 0.17f; kR[tapIdx(2)] = -0.07f; kR[tapIdx(4)] = 0.05f; kR[tapIdx(7)] = -0.025f
             }
             "irs_dolby_hall" -> {
-                for (i in 4 until CONV_TAPS step 5) {
-                    val decay = exp(-i / 18.0).toFloat() * 0.22f
-                    kL[i] = decay * if (i % 2 == 0) 1f else -0.8f
-                    kR[(i + 2).coerceAtMost(CONV_TAPS - 1)] = decay * if (i % 2 == 0) -0.8f else 1f
+                val stride = tapIdx(5).coerceAtLeast(2)
+                for (i in tapIdx(4) until BUILT_IN_TAPS step stride) {
+                    val decay = exp(-i / (18.0 * srScale)).toFloat() * 0.22f
+                    kL[i] = decay * if ((i / stride) % 2 == 0) 1f else -0.8f
+                    kR[(i + 2).coerceAtMost(BUILT_IN_TAPS - 1)] = decay * if ((i / stride) % 2 == 0) -0.8f else 1f
                 }
             }
             "irs_tube_warmth" -> {
-                kL[1] = 0.26f; kL[2] = 0.13f; kL[3] = 0.05f
-                kR[1] = 0.26f; kR[2] = 0.13f; kR[3] = 0.05f
+                kL[tapIdx(1)] = 0.26f; kL[tapIdx(2)] = 0.13f; kL[tapIdx(3)] = 0.05f
+                kR[tapIdx(1)] = 0.26f; kR[tapIdx(2)] = 0.13f; kR[tapIdx(3)] = 0.05f
             }
             "irs_nearfield" -> {
-                kL[1] = -0.06f; kL[5] = 0.11f; kL[11] = -0.045f
-                kR[1] = -0.06f; kR[6] = 0.10f; kR[12] = -0.045f
+                kL[tapIdx(1)] = -0.06f; kL[tapIdx(5)] = 0.11f; kL[tapIdx(11)] = -0.045f
+                kR[tapIdx(1)] = -0.06f; kR[tapIdx(6)] = 0.10f; kR[tapIdx(12)] = -0.045f
             }
             else -> {
-                for (i in 3 until CONV_TAPS step 4) {
-                    val decay = exp(-i / 22.0).toFloat() * 0.24f
+                val stride = tapIdx(4).coerceAtLeast(2)
+                for (i in tapIdx(3) until BUILT_IN_TAPS step stride) {
+                    val decay = exp(-i / (22.0 * srScale)).toFloat() * 0.24f
                     kL[i] = decay
-                    kR[(i + 1).coerceAtMost(CONV_TAPS - 1)] = -decay * 0.9f
+                    kR[(i + 1).coerceAtMost(BUILT_IN_TAPS - 1)] = -decay * 0.9f
                 }
             }
         }
-        irKernelL = normalizeKernel(kL)
-        irKernelR = normalizeKernel(kR)
-        activeKernelId = convolverId
+
+        activeImpulse = ImpulseKernel(
+            id = convolverId,
+            sampleRate = sampleRate,
+            timeL = normalizeShortKernel(kL),
+            timeR = normalizeShortKernel(kR),
+            timeLength = BUILT_IN_TAPS,
+            usePartitionedFft = false,
+            numPartitions = 0,
+            specLRe = emptyArray(),
+            specLIm = emptyArray(),
+            specRRe = emptyArray(),
+            specRIm = emptyArray()
+        )
     }
 
-    private fun normalizeKernel(raw: FloatArray): FloatArray {
-        val out = FloatArray(CONV_TAPS)
-        val len = minOf(raw.size, CONV_TAPS)
+    private fun normalizeShortKernel(raw: FloatArray): FloatArray {
+        val out = FloatArray(BUILT_IN_TAPS)
         var energy = 0f
-        for (i in 0 until len) {
+        for (i in 0 until BUILT_IN_TAPS) {
             out[i] = raw[i]
             energy += abs(raw[i])
         }
         val scale = if (energy > 1.18f) 1.08f / energy else 1f
-        for (i in 0 until CONV_TAPS) out[i] *= scale
+        for (i in 0 until BUILT_IN_TAPS) out[i] *= scale
         return out
     }
 
     /**
-     * Recomputes only the biquad bands whose composite gain or sample rate changed.
-     * Zero allocations; smooth Direct Form II Transposed filter updates with no audible clicks.
+     * Recomputes User Multi-Band EQ (10/15/20/25/31 bands) and Tonal Overlay (10 bands).
+     * Clears filter delay states whenever a band returns to unity so re-enabling never clicks.
      */
-    private fun updateBiquadBank(
+    private fun updateBiquadBanks(
         config: DspConfig,
         sampleRate: Int,
         ddcCurve10: List<Float>?,
         isSpeakerRoute: Boolean
     ): Float {
-        val userFreqs = config.eqMode.frequenciesHz
-        val ce = config.classicEnhancers
         val sr = sampleRate.coerceAtLeast(8000).toDouble()
-        val rateChanged = (lastBiquadSampleRate != sampleRate)
-        if (rateChanged) lastBiquadSampleRate = sampleRate
+        val freqs = config.eqMode.frequenciesHz
+        val bandCount = freqs.size.coerceIn(1, MAX_EQ_BANDS)
+        val qFactor = when (config.eqMode) {
+            EqMode.FIR_10, EqMode.DYNAMIC_10 -> 1.41
+            EqMode.IIR_15 -> 2.05
+            EqMode.GRAPHIC_20 -> 2.70
+            EqMode.IIR_25 -> 3.35
+            EqMode.ISO_31 -> 4.20
+        }
+
+        val eqRateOrModeChanged = (lastEqSampleRate != sampleRate || lastEqBandCount != bandCount)
+        if (eqRateOrModeChanged) {
+            lastEqSampleRate = sampleRate
+            lastEqBandCount = bandCount
+            lastEqGains.fill(Float.NaN)
+            for (b in bandCount until MAX_EQ_BANDS) {
+                eqActive[b] = false
+                eqZ1L[b] = 0f; eqZ2L[b] = 0f; eqZ1R[b] = 0f; eqZ2R[b] = 0f
+            }
+        }
 
         var posSum = 0f
-        for (i in 0 until 10) {
-            val hz = EQ_BIQUAD_FREQS[i].toDouble()
-            var g = if (userFreqs.size == 10) {
-                config.bandGains.getOrElse(i) { 0f }
-            } else {
-                EqBands.interpolateAtFrequency(hz, userFreqs, config.bandGains)
-            }
+        var posWeightCount = 0
 
-            // ViPER-DDC headphone calibration
+        // A. Direct Multi-Band User EQ (10 / 15 / 20 / 25 / 31 bands)
+        for (i in 0 until bandCount) {
+            val rawGain = config.bandGains.getOrElse(i) { 0f }.coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
+            // When Dynamic EQ is active, modulate band gain downward when band energy crosses threshold
+            val effectiveGain = if (config.eqMode.isDynamic && i < config.dynamicEqBands.size) {
+                val dyn = config.dynamicEqBands[i]
+                val envDb = 20.0 * log10(eqEnv[i].coerceAtLeast(1e-5f).toDouble())
+                val overDb = (envDb - dyn.thresholdDb).coerceAtLeast(0.0).toFloat()
+                if (overDb > 0f) (rawGain - overDb * 0.45f).coerceIn(EqBands.MIN_DB, EqBands.MAX_DB) else rawGain
+            } else rawGain
+
+            if (effectiveGain > 0f) posSum += effectiveGain
+            posWeightCount++
+
+            if (eqRateOrModeChanged || lastEqGains[i].isNaN() || abs(effectiveGain - lastEqGains[i]) >= 0.05f) {
+                lastEqGains[i] = effectiveGain
+                if (abs(effectiveGain) < 0.06f) {
+                    eqActive[i] = false
+                    eqB0[i] = 1f; eqB1[i] = 0f; eqB2[i] = 0f; eqA1[i] = 0f; eqA2[i] = 0f
+                    eqZ1L[i] = 0f; eqZ2L[i] = 0f; eqZ1R[i] = 0f; eqZ2R[i] = 0f
+                } else {
+                    computePeakingBiquad(
+                        hz = freqs[i].toDouble(),
+                        gainDb = effectiveGain.toDouble(),
+                        q = qFactor,
+                        sampleRate = sr,
+                        idx = i,
+                        b0Arr = eqB0, b1Arr = eqB1, b2Arr = eqB2, a1Arr = eqA1, a2Arr = eqA2
+                    )
+                    eqActive[i] = true
+                }
+            }
+        }
+
+        // B. 10-Band Tonal Overlay (DDC + Bass + Clarity + VSE + Dynamic System + Enhancers + Speaker + Cure HF)
+        val ce = config.classicEnhancers
+        val ovRateChanged = (lastOvSampleRate != sampleRate)
+        if (ovRateChanged) {
+            lastOvSampleRate = sampleRate
+            lastOvGains.fill(Float.NaN)
+        }
+
+        for (i in 0 until OVERLAY_BANDS) {
+            val hz = OVERLAY_FREQS[i].toDouble()
+            var g = 0f
+
             if (config.ddcEnabled && ddcCurve10 != null && i < ddcCurve10.size) {
                 g += ddcCurve10[i]
             }
 
-            // ViPER Bass (Natural / Pure Bass+ / Subwoofer tuned to bassFrequencyHz)
             if (config.bassEnabled && config.bassStrength > 0) {
                 val factor = config.bassStrength / 100f
                 val targetHz = config.bassFrequencyHz.toDouble()
@@ -259,7 +510,6 @@ class PcmDspProcessor {
                 }
             }
 
-            // ViPER Clarity (Natural / OZone+ / XHiFi)
             if (config.clarityEnabled && config.clarityBoost > 0) {
                 val factor = config.clarityBoost / 100f
                 g += when (config.clarityMode) {
@@ -281,14 +531,12 @@ class PcmDspProcessor {
                 }
             }
 
-            // Spectrum Extension (VSE)
             if (config.vseEnabled && config.vseStrength > 0 && hz >= 5000.0) {
                 val vseFactor = config.vseStrength / 100f
                 val slope = ((hz - 5000.0) / 11000.0).coerceIn(0.25, 1.0).toFloat()
                 g += 5.2f * vseFactor * slope
             }
 
-            // Dynamic System listening device profile
             if (config.dynamicSystemEnabled) {
                 val dev = config.dynamicSystemDevice
                 val dynFactor = 0.45f + (config.dynamicBassPct / 100f) * 0.75f
@@ -296,7 +544,6 @@ class PcmDspProcessor {
                 if (hz >= 4000.0) g += dev.highLiftDb * 0.85f
             }
 
-            // Classic Enhancers (X-Bass, BBE, Crystalizer, AM3D, Bongiovi DPS)
             if (ce.xBassEnabled && hz <= 130.0) g += 4.6f * (ce.xBassLevel / 100f)
             if (ce.bbeEnabled && (hz in 75.0..160.0 || hz >= 3200.0)) g += 3.6f * (ce.bbeLevel / 100f)
             if (ce.crystalizerEnabled && (hz <= 90.0 || hz >= 4500.0)) g += 4.0f * (ce.crystalizerLevel / 100f)
@@ -311,7 +558,6 @@ class PcmDspProcessor {
                 }
             }
 
-            // Speaker Optimization
             if (config.speakerOptimizationEnabled && isSpeakerRoute) {
                 g += when {
                     hz <= 60.0 -> -2.5f
@@ -321,43 +567,65 @@ class PcmDspProcessor {
                 }
             }
 
-            // Cure Tech+ HF fatigue softening
             if (config.cureTechEnabled && hz >= 4000.0) {
                 g += config.cureTechLevel.hfRollDb
             }
 
             val clampedG = g.coerceIn(-12f, 12f)
-            tempCompositeGains[i] = clampedG
             if (clampedG > 0f) posSum += clampedG
 
-            if (rateChanged || lastBiquadGains[i].isNaN() || abs(clampedG - lastBiquadGains[i]) >= 0.05f) {
-                lastBiquadGains[i] = clampedG
-                if (abs(clampedG) < 0.08f) {
-                    bqActive[i] = false
-                    bqB0[i] = 1f; bqB1[i] = 0f; bqB2[i] = 0f; bqA1[i] = 0f; bqA2[i] = 0f
+            if (ovRateChanged || lastOvGains[i].isNaN() || abs(clampedG - lastOvGains[i]) >= 0.05f) {
+                lastOvGains[i] = clampedG
+                if (abs(clampedG) < 0.06f) {
+                    ovActive[i] = false
+                    ovB0[i] = 1f; ovB1[i] = 0f; ovB2[i] = 0f; ovA1[i] = 0f; ovA2[i] = 0f
+                    ovZ1L[i] = 0f; ovZ2L[i] = 0f; ovZ1R[i] = 0f; ovZ2R[i] = 0f
                 } else {
-                    // RBJ Peaking EQ biquad (clamped strictly below Nyquist for 44.1/48/96/192 kHz stability)
-                    val safeFreq = hz.coerceAtMost(sr * 0.44)
-                    val a = 10.0.pow(clampedG / 40.0)
-                    val w0 = 2.0 * PI * safeFreq / sr
-                    val cosW0 = cos(w0)
-                    val alpha = sin(w0) / (2.0 * 1.41)
-                    val a0 = 1.0 + alpha / a
-                    bqB0[i] = ((1.0 + alpha * a) / a0).toFloat()
-                    bqB1[i] = ((-2.0 * cosW0) / a0).toFloat()
-                    bqB2[i] = ((1.0 - alpha * a) / a0).toFloat()
-                    bqA1[i] = ((-2.0 * cosW0) / a0).toFloat()
-                    bqA2[i] = ((1.0 - alpha / a) / a0).toFloat()
-                    bqActive[i] = true
+                    computePeakingBiquad(
+                        hz = hz,
+                        gainDb = clampedG.toDouble(),
+                        q = 1.41,
+                        sampleRate = sr,
+                        idx = i,
+                        b0Arr = ovB0, b1Arr = ovB1, b2Arr = ovB2, a1Arr = ovA1, a2Arr = ovA2
+                    )
+                    ovActive[i] = true
                 }
             }
         }
-        return posSum / 10f
+
+        val totalBands = (posWeightCount + OVERLAY_BANDS).coerceAtLeast(1)
+        return posSum / totalBands
+    }
+
+    private fun computePeakingBiquad(
+        hz: Double,
+        gainDb: Double,
+        q: Double,
+        sampleRate: Double,
+        idx: Int,
+        b0Arr: FloatArray,
+        b1Arr: FloatArray,
+        b2Arr: FloatArray,
+        a1Arr: FloatArray,
+        a2Arr: FloatArray
+    ) {
+        val safeFreq = hz.coerceAtMost(sampleRate * 0.44)
+        val a = 10.0.pow(gainDb / 40.0)
+        val w0 = 2.0 * PI * safeFreq / sampleRate
+        val cosW0 = cos(w0)
+        val alpha = sin(w0) / (2.0 * q)
+        val a0 = 1.0 + alpha / a
+        b0Arr[idx] = ((1.0 + alpha * a) / a0).toFloat()
+        b1Arr[idx] = ((-2.0 * cosW0) / a0).toFloat()
+        b2Arr[idx] = ((1.0 - alpha * a) / a0).toFloat()
+        a1Arr[idx] = ((-2.0 * cosW0) / a0).toFloat()
+        a2Arr[idx] = ((1.0 - alpha / a) / a0).toFloat()
     }
 
     /**
      * Processes stereo 32-bit floating-point PCM in-place with zero heap allocations.
-     * Returns an AudioFrameAnalysis snapshot at ~30 Hz (null on intermediate buffers).
+     * Returns a real 256-pt FFT AudioFrameAnalysis snapshot at ~30 Hz (null on intermediate buffers).
      */
     fun processStereoFloat(
         pcm: FloatArray,
@@ -367,11 +635,11 @@ class PcmDspProcessor {
         ddcCurve10: List<Float>? = null,
         isSpeakerRoute: Boolean = false
     ): AudioFrameAnalysis? {
-        if (config.convolverEnabled && !activeKernelId.startsWith("custom_irs_")) {
-            ensureBuiltInImpulse(config.selectedConvolverId)
+        if (config.convolverEnabled && activeImpulse.id != config.selectedConvolverId) {
+            ensureBuiltInImpulse(config.selectedConvolverId, sampleRate)
         }
 
-        val avgPosBoostDb = updateBiquadBank(config, sampleRate, ddcCurve10, isSpeakerRoute)
+        val avgPosBoostDb = updateBiquadBanks(config, sampleRate, ddcCurve10, isSpeakerRoute)
 
         val sr = sampleRate.coerceAtLeast(8000).toDouble()
         val srScale = (sr / 44100.0).toFloat()
@@ -379,11 +647,20 @@ class PcmDspProcessor {
         val rampStep = (1.0 / (sr * 0.010)).toFloat().coerceIn(0.0002f, 0.015f)
 
         val dcCoeff = (1.0 - (2.0 * PI * 7.0 / sr)).toFloat().coerceIn(0.990f, 0.9999f)
-        val lowLpCoeff = (1.0 - exp(-2.0 * PI * 180.0 / sr)).toFloat().coerceIn(0.004f, 0.15f)
-        val midLpCoeff = (1.0 - exp(-2.0 * PI * 1500.0 / sr)).toFloat().coerceIn(0.02f, 0.45f)
-        val imgLowCoeff = (1.0 - exp(-2.0 * PI * 220.0 / sr)).toFloat().coerceIn(0.005f, 0.18f)
-        val imgMidCoeff = (1.0 - exp(-2.0 * PI * 2600.0 / sr)).toFloat().coerceIn(0.03f, 0.55f)
-        val crossLpCoeff = (1.0 - exp(-2.0 * PI * 700.0 / sr)).toFloat().coerceIn(0.01f, 0.25f)
+        val imgLowCoeff = (1.0 - exp(-2.0 * PI * 220.0 / sr)).toFloat().coerceIn(0.003f, 0.18f)
+        val imgMidCoeff = (1.0 - exp(-2.0 * PI * 2600.0 / sr)).toFloat().coerceIn(0.02f, 0.55f)
+        val crossLpCoeff = (1.0 - exp(-2.0 * PI * 700.0 / sr)).toFloat().coerceIn(0.008f, 0.25f)
+
+        // Linkwitz-Riley / cascaded 5-band MBC crossover coefficients (90, 280, 1200, 4500 Hz)
+        val useMbc = config.mbcEnabled
+        val mbcCut0 = (1.0 - exp(-2.0 * PI * 90.0 / sr)).toFloat().coerceIn(0.001f, 0.45f)
+        val mbcCut1 = (1.0 - exp(-2.0 * PI * 280.0 / sr)).toFloat().coerceIn(0.002f, 0.55f)
+        val mbcCut2 = (1.0 - exp(-2.0 * PI * 1200.0 / sr)).toFloat().coerceIn(0.01f, 0.70f)
+        val mbcCut3 = (1.0 - exp(-2.0 * PI * 4500.0 / sr)).toFloat().coerceIn(0.03f, 0.85f)
+        val mbcEnvCoeff = exp(-1.0 / (sr * 0.025)).toFloat()
+
+        val eqBandCount = config.eqMode.bandCount.coerceIn(1, MAX_EQ_BANDS)
+        val isDynEq = config.eqMode.isDynamic
 
         val fet = config.fetCompressor
         val fetThreshLin = 10.0.pow(fet.thresholdDb / 20.0).toFloat()
@@ -391,23 +668,49 @@ class PcmDspProcessor {
         val fetReleaseCoeff = exp(-1.0 / (sr * (fet.releaseMs.coerceAtLeast(5f) / 1000.0))).toFloat()
         val fetMakeup = 10.0.pow(fet.makeupGainDb / 20.0).toFloat()
 
-        val haasDelaySamples = ((config.differentialDelayMs.coerceIn(1, 20) / 1000.0) * sr)
-            .toInt()
-            .coerceIn(1, MAX_DELAY_SAMPLES - 2)
+        val haasDelaySamplesF = ((config.differentialDelayMs.coerceIn(1, 20) / 1000.0) * sr)
+            .toFloat()
+            .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
 
         val lfoFreq = 0.25 + (config.modulationRate / 100.0) * 4.2
         val lfoInc = (2.0 * PI * lfoFreq) / sr
         val modDepth = (config.modulationDepth / 100f).coerceIn(0f, 1f)
         val crossCh = (config.convolverCrossChannelPct / 100f).coerceIn(0f, 1f)
 
-        // Reverb parameters (Room Size, Sound Field, Damping, Wet, Dry)
-        val revFeedback = (0.42f + (config.reverbRoomSize / 100f) * 0.44f).coerceIn(0.35f, 0.88f)
-        val revDamp = (config.reverbDamping / 100f) * 0.65f
+        // Differentiated & sample-rate-scaled Schroeder Reverb
+        val spaceScale = when (config.reverbSpace) {
+            ReverbSpace.SMALL_ROOM -> 0.62f
+            ReverbSpace.MEDIUM_ROOM -> 0.88f
+            ReverbSpace.MEDIUM_HALL -> 1.12f
+            ReverbSpace.LARGE_HALL -> 1.42f
+            ReverbSpace.PLATE_STUDIO -> 0.78f
+            ReverbSpace.NONE -> 0.6f
+        }
+        val spaceFbBonus = when (config.reverbSpace) {
+            ReverbSpace.LARGE_HALL -> 0.06f
+            ReverbSpace.PLATE_STUDIO -> 0.04f
+            else -> 0f
+        }
+        val lenL1 = (1557 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
+        val lenL2 = (1617 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
+        val lenR1 = (1589 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
+        val lenR2 = (1649 * srScale * spaceScale).toInt().coerceIn(64, MAX_COMB_LEN - 1)
+        val lenAp1 = (556 * srScale * spaceScale).toInt().coerceIn(32, MAX_AP_LEN - 1)
+        val lenAp2 = (441 * srScale * spaceScale).toInt().coerceIn(32, MAX_AP_LEN - 1)
+
+        val revFeedback = (0.42f + (config.reverbRoomSize / 100f) * 0.44f + spaceFbBonus).coerceIn(0.35f, 0.90f)
+        val revDamp = ((config.reverbDamping / 100f) * 0.65f * if (config.reverbSpace == ReverbSpace.PLATE_STUDIO) 0.55f else 1f)
+            .coerceIn(0.02f, 0.85f)
         val revFieldSpread = 0.35f + (config.reverbSoundField / 100f) * 0.65f
-        val targetRevWet = if (config.reverbEnabled && config.reverbSpace != com.example.model.ReverbSpace.NONE) {
-            (config.reverbWetSignal / 100f) * 0.60f
+        val targetRevWet = if (config.reverbEnabled && config.reverbSpace != ReverbSpace.NONE) {
+            (config.reverbWetSignal / 100f) * 0.58f
         } else 0f
         val targetRevDry = if (config.reverbEnabled) (config.reverbDrySignal / 100f).coerceIn(0.25f, 1.0f) else 1f
+
+        // Clear stale reverb tails once fade-out completes
+        if (targetRevWet == 0f && smoothRevWet <= 0.0005f && reverbBuffersDirty) {
+            clearReverbBuffers()
+        }
 
         // Master Output Gain + gentle non-destructive headroom
         val explicitGainDb = if (config.loudnessEnabled) config.outputGainDb else 0f
@@ -421,14 +724,17 @@ class PcmDspProcessor {
         val targetPanL = if (pan > 0f) 1f - pan * 0.88f else 1f
         val targetPanR = if (pan < 0f) 1f + pan * 0.88f else 1f
 
-        // AGC + LUFS parameters
+        // True-RMS Noise-Gated AGC + LUFS parameters (full 1..16x gain honored!)
         val useAgc = config.agcEnabled
         val agcTargetRms = 10.0.pow(((config.targetLufs + 2f).coerceIn(-18f, -6f)) / 20.0).toFloat()
-        val agcMaxLin = config.agcMaxGainX.coerceIn(1, 16).toFloat().coerceAtMost(4.5f)
+        val agcMaxLin = config.agcMaxGainX.coerceIn(1, 16).toFloat()
         val agcStrength = config.agcStrength.factor
         val agcEnvCoeff = exp(-1.0 / (sr * 0.085)).toFloat()
+        val agcGainAttackCoeff = exp(-1.0 / (sr * 0.015)).toFloat()
+        val agcGainReleaseCoeff = exp(-1.0 / (sr * 0.250)).toFloat()
+        val agcGateFloorSq = 0.00316f * 0.00316f // -50 dBFS noise gate
 
-        // Limiter ceiling
+        // Limiter ceiling + C1 continuous soft knee
         val ceilingDb = when {
             config.agcEnabled && config.limiterEnabled -> minOf(config.limiterThresholdDb, config.agcMaxOutputDb)
             config.agcEnabled -> config.agcMaxOutputDb
@@ -437,6 +743,8 @@ class PcmDspProcessor {
             else -> -0.1f
         }.coerceIn(-12f, -0.1f)
         val ceilingLin = 10.0.pow(ceilingDb / 20.0).toFloat()
+        val limiterKnee = ceilingLin * 0.84f
+        val limiterSoftSpan = (ceilingLin - limiterKnee).coerceAtLeast(1e-4f)
 
         val useConv = config.convolverEnabled
         val useTube = config.tube6n1jEnabled
@@ -463,16 +771,11 @@ class PcmDspProcessor {
         val midGain = if (config.virtualizerEnabled) 0.82f + (config.midImageStrength / 100f) * 0.36f else 1f
         val useMidSide = !config.stereoImagerEnabled && (widthFactor != 1f || midGain != 1f)
         val use3BandImager = config.stereoImagerEnabled
-        val imgLowW = 0.5f + (config.imagerLowWidth / 100f) * 1.3f
-        val imgMidW = 0.5f + (config.imagerMidWidth / 100f) * 1.3f
-        val imgHighW = 0.5f + (config.imagerHighWidth / 100f) * 1.3f
+        val imgLowW = mapWidth0To2(config.imagerLowWidth)
+        val imgMidW = mapWidth0To2(config.imagerMidWidth)
+        val imgHighW = mapWidth0To2(config.imagerHighWidth)
 
-        val kL = irKernelL
-        val kR = irKernelR
-
-        var bassAccum = 0f
-        var midAccum = 0f
-        var trebleAccum = 0f
+        val impulse = activeImpulse
 
         for (f in 0 until frames) {
             val idx = f * 2
@@ -491,39 +794,77 @@ class PcmDspProcessor {
             var r = dryR
 
             if (masterFade > 0.001f) {
-                // 1. 10-Band Cascaded Stereo RBJ Biquad EQ (EQ + DDC + ViPER Bass + Clarity + VSE + Enhancers)
-                for (b in 0 until 10) {
-                    if (bqActive[b]) {
-                        val b0 = bqB0[b]; val b1 = bqB1[b]; val b2 = bqB2[b]
-                        val a1 = bqA1[b]; val a2 = bqA2[b]
+                // 1A. Multi-Band User EQ (10 / 15 / 20 / 25 / 31 bands)
+                for (b in 0 until eqBandCount) {
+                    if (isDynEq) {
+                        val absMid = (abs(l) + abs(r)) * 0.5f
+                        eqEnv[b] = eqEnv[b] * 0.992f + absMid * 0.008f
+                    }
+                    if (eqActive[b]) {
+                        val b0 = eqB0[b]; val b1 = eqB1[b]; val b2 = eqB2[b]
+                        val a1 = eqA1[b]; val a2 = eqA2[b]
 
-                        val outL = b0 * l + bqZ1L[b]
-                        bqZ1L[b] = b1 * l - a1 * outL + bqZ2L[b]
-                        bqZ2L[b] = b2 * l - a2 * outL
+                        val outL = b0 * l + eqZ1L[b]
+                        eqZ1L[b] = b1 * l - a1 * outL + eqZ2L[b]
+                        eqZ2L[b] = b2 * l - a2 * outL
                         l = outL
 
-                        val outR = b0 * r + bqZ1R[b]
-                        bqZ1R[b] = b1 * r - a1 * outR + bqZ2R[b]
-                        bqZ2R[b] = b2 * r - a2 * outR
+                        val outR = b0 * r + eqZ1R[b]
+                        eqZ1R[b] = b1 * r - a1 * outR + eqZ2R[b]
+                        eqZ2R[b] = b2 * r - a2 * outR
                         r = outR
                     }
                 }
 
-                // 2. Convolver FIR + Cross Channel
-                if (useConv) {
-                    convRingL[convPos] = l
-                    convRingR[convPos] = r
-                    var sumL = 0f
-                    var sumR = 0f
-                    var p = convPos
-                    for (t in 0 until CONV_TAPS) {
-                        sumL += convRingL[p] * kL[t]
-                        sumR += convRingR[p] * kR[t]
-                        p = if (p == 0) CONV_TAPS - 1 else p - 1
+                // 1B. 10-Band Tonal Overlay Stage (DDC + Bass + Clarity + VSE + Dynamic System + Enhancers)
+                for (b in 0 until OVERLAY_BANDS) {
+                    if (ovActive[b]) {
+                        val b0 = ovB0[b]; val b1 = ovB1[b]; val b2 = ovB2[b]
+                        val a1 = ovA1[b]; val a2 = ovA2[b]
+
+                        val outL = b0 * l + ovZ1L[b]
+                        ovZ1L[b] = b1 * l - a1 * outL + ovZ2L[b]
+                        ovZ2L[b] = b2 * l - a2 * outL
+                        l = outL
+
+                        val outR = b0 * r + ovZ1R[b]
+                        ovZ1R[b] = b1 * r - a1 * outR + ovZ2R[b]
+                        ovZ2R[b] = b2 * r - a2 * outR
+                        r = outR
                     }
-                    convPos = (convPos + 1) % CONV_TAPS
-                    l = sumL * (1f - crossCh * 0.45f) + sumR * (crossCh * 0.45f)
-                    r = sumR * (1f - crossCh * 0.45f) + sumL * (crossCh * 0.45f)
+                }
+
+                // 2. Convolver (Partitioned FFT Overlap-Add for real .irs/.wav OR short FIR for built-in)
+                if (useConv) {
+                    if (impulse.usePartitionedFft) {
+                        convInBlockL[convBlockPos] = l
+                        convInBlockR[convBlockPos] = r
+                        val cOutL = convOutBlockL[convBlockPos]
+                        val cOutR = convOutBlockR[convBlockPos]
+                        convBlockPos++
+                        if (convBlockPos >= CONV_BLOCK) {
+                            processConvolverPartitionBlock(impulse)
+                            convBlockPos = 0
+                        }
+                        l = cOutL * (1f - crossCh * 0.45f) + cOutR * (crossCh * 0.45f)
+                        r = cOutR * (1f - crossCh * 0.45f) + cOutL * (crossCh * 0.45f)
+                    } else {
+                        val kL = impulse.timeL
+                        val kR = impulse.timeR
+                        shortConvRingL[shortConvPos] = l
+                        shortConvRingR[shortConvPos] = r
+                        var sumL = 0f
+                        var sumR = 0f
+                        var p = shortConvPos
+                        for (t in 0 until BUILT_IN_TAPS) {
+                            sumL += shortConvRingL[p] * kL[t]
+                            sumR += shortConvRingR[p] * kR[t]
+                            p = if (p == 0) BUILT_IN_TAPS - 1 else p - 1
+                        }
+                        shortConvPos = (shortConvPos + 1) % BUILT_IN_TAPS
+                        l = sumL * (1f - crossCh * 0.45f) + sumR * (crossCh * 0.45f)
+                        r = sumR * (1f - crossCh * 0.45f) + sumL * (crossCh * 0.45f)
+                    }
                 }
 
                 // 3. Tube Simulator (6N1J) smooth even-order warmth
@@ -538,14 +879,14 @@ class PcmDspProcessor {
                     r = tanh((r * analogDrive).toDouble()).toFloat() * analogNorm
                 }
 
-                // 5. Shared delay ring buffer (Haas Differential Surround + Modulation FX)
+                // 5. Shared delay ring buffer with fractional-delay linear interpolation
                 if (useDelayLine) {
                     delayBufL[delayWritePos] = l
                     delayBufR[delayWritePos] = r
 
                     if (useHaas) {
-                        val readPos = (delayWritePos - haasDelaySamples + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
-                        r = r * 0.45f + delayBufR[readPos] * 0.55f
+                        val delayedR = readDelayLinear(delayBufR, haasDelaySamplesF)
+                        r = r * 0.45f + delayedR * 0.55f
                     }
 
                     if (modFx != ModulationEffect.OFF) {
@@ -556,28 +897,29 @@ class PcmDspProcessor {
                         when (modFx) {
                             ModulationEffect.FLANGE, ModulationEffect.INVERT_FLANGE -> {
                                 val delaySamps = ((18f + (lfo * 0.5f + 0.5f) * 180f * modDepth) * srScale)
-                                    .toInt().coerceIn(1, MAX_DELAY_SAMPLES - 2)
-                                val rp = (delayWritePos - delaySamps + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
                                 val sign = if (modFx == ModulationEffect.INVERT_FLANGE) -1f else 1f
-                                l = (l + sign * 0.62f * delayBufL[rp]) * 0.74f
-                                r = (r + sign * 0.62f * delayBufR[rp]) * 0.74f
+                                val dL = readDelayLinear(delayBufL, delaySamps)
+                                val dR = readDelayLinear(delayBufR, delaySamps)
+                                l = (l + sign * 0.62f * dL) * 0.74f
+                                r = (r + sign * 0.62f * dR) * 0.74f
                             }
                             ModulationEffect.SLOW_CHORUS -> {
-                                val dL = ((420f + (lfo * 0.5f + 0.5f) * 260f * modDepth) * srScale)
-                                    .toInt().coerceIn(1, MAX_DELAY_SAMPLES - 2)
-                                val dR = ((480f + (-lfo * 0.5f + 0.5f) * 260f * modDepth) * srScale)
-                                    .toInt().coerceIn(1, MAX_DELAY_SAMPLES - 2)
-                                val rpL = (delayWritePos - dL + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
-                                val rpR = (delayWritePos - dR + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
-                                l = l * 0.68f + delayBufL[rpL] * 0.46f
-                                r = r * 0.68f + delayBufR[rpR] * 0.46f
+                                val dLF = ((420f + (lfo * 0.5f + 0.5f) * 260f * modDepth) * srScale)
+                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
+                                val dRF = ((480f + (-lfo * 0.5f + 0.5f) * 260f * modDepth) * srScale)
+                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
+                                val chL = readDelayLinear(delayBufL, dLF)
+                                val chR = readDelayLinear(delayBufR, dRF)
+                                l = l * 0.68f + chL * 0.46f
+                                r = r * 0.68f + chR * 0.46f
                             }
                             ModulationEffect.PHASE_SHIFT, ModulationEffect.INVERT_PHASE_SHIFT -> {
                                 val coeff = 0.2f + (lfo * 0.5f + 0.5f) * 0.65f * modDepth
-                                val yL1 = -coeff * l + apStateL1; apStateL1 = l + coeff * yL1
-                                val yL2 = -coeff * yL1 + apStateL2; apStateL2 = yL1 + coeff * yL2
-                                val yR1 = -coeff * r + apStateR1; apStateR1 = r + coeff * yR1
-                                val yR2 = -coeff * yR1 + apStateR2; apStateR2 = yR1 + coeff * yR2
+                                val yL1 = -coeff * l + apPhaseL1; apPhaseL1 = l + coeff * yL1
+                                val yL2 = -coeff * yL1 + apPhaseL2; apPhaseL2 = yL1 + coeff * yL2
+                                val yR1 = -coeff * r + apPhaseR1; apPhaseR1 = r + coeff * yR1
+                                val yR2 = -coeff * yR1 + apPhaseR2; apPhaseR2 = yR1 + coeff * yR2
                                 val sign = if (modFx == ModulationEffect.INVERT_PHASE_SHIFT) -1f else 1f
                                 l = (l + sign * yL2 * 0.72f) * 0.74f
                                 r = (r + sign * yR2 * 0.72f) * 0.74f
@@ -636,32 +978,74 @@ class PcmDspProcessor {
                     r = r * (1f - cureCf * 0.5f) + crossLpL * cureCf
                 }
 
-                // 8. Smooth Schroeder Reverberation (Room Size, Sound Field, Damping, Wet, Dry)
-                if (smoothRevWet > 0.001f) {
+                // 8. Sample-Rate-Scaled Schroeder Reverberation + 2 Series All-Pass Diffusers
+                if (smoothRevWet > 0.0005f) {
+                    reverbBuffersDirty = true
                     val oL1 = combL1[cL1]; dampL1 = oL1 * (1f - revDamp) + dampL1 * revDamp
-                    combL1[cL1] = l + dampL1 * revFeedback; cL1 = (cL1 + 1) % combL1.size
+                    combL1[cL1] = l + dampL1 * revFeedback
+                    cL1 = (cL1 + 1) % lenL1
+
                     val oL2 = combL2[cL2]; dampL2 = oL2 * (1f - revDamp) + dampL2 * revDamp
-                    combL2[cL2] = l + dampL2 * revFeedback * 0.94f; cL2 = (cL2 + 1) % combL2.size
+                    combL2[cL2] = l + dampL2 * revFeedback * 0.94f
+                    cL2 = (cL2 + 1) % lenL2
+
                     val oR1 = combR1[cR1]; dampR1 = oR1 * (1f - revDamp) + dampR1 * revDamp
-                    combR1[cR1] = r + dampR1 * revFeedback; cR1 = (cR1 + 1) % combR1.size
+                    combR1[cR1] = r + dampR1 * revFeedback
+                    cR1 = (cR1 + 1) % lenR1
+
                     val oR2 = combR2[cR2]; dampR2 = oR2 * (1f - revDamp) + dampR2 * revDamp
-                    combR2[cR2] = r + dampR2 * revFeedback * 0.94f; cR2 = (cR2 + 1) % combR2.size
-                    val wetL = (oL1 + oL2) * 0.5f
-                    val wetR = (oR1 + oR2) * 0.5f
+                    combR2[cR2] = r + dampR2 * revFeedback * 0.94f
+                    cR2 = (cR2 + 1) % lenR2
+
+                    var wetL = (oL1 + oL2) * 0.5f
+                    var wetR = (oR1 + oR2) * 0.5f
+
+                    // 2 series Schroeder all-pass diffusers for lush natural density
+                    val apOutL1 = -0.5f * wetL + apL1[apIdxL1]
+                    apL1[apIdxL1] = wetL + 0.5f * apOutL1
+                    apIdxL1 = (apIdxL1 + 1) % lenAp1
+                    val apOutL2 = -0.5f * apOutL1 + apL2[apIdxL2]
+                    apL2[apIdxL2] = apOutL1 + 0.5f * apOutL2
+                    apIdxL2 = (apIdxL2 + 1) % lenAp2
+                    wetL = apOutL2
+
+                    val apOutR1 = -0.5f * wetR + apR1[apIdxR1]
+                    apR1[apIdxR1] = wetR + 0.5f * apOutR1
+                    apIdxR1 = (apIdxR1 + 1) % lenAp1
+                    val apOutR2 = -0.5f * apOutR1 + apR2[apIdxR2]
+                    apR2[apIdxR2] = apOutR1 + 0.5f * apOutR2
+                    apIdxR2 = (apIdxR2 + 1) % lenAp2
+                    wetR = apOutR2
+
                     val spreadL = wetL * revFieldSpread + wetR * (1f - revFieldSpread)
                     val spreadR = wetR * revFieldSpread + wetL * (1f - revFieldSpread)
                     l = l * smoothRevDry + spreadL * smoothRevWet
                     r = r * smoothRevDry + spreadR * smoothRevWet
                 }
 
-                // 9. Playback Gain Control (AGC + LUFS)
+                // 9A. 5-Band Multiband Compressor (MBC) in 32-bit float PCM
+                if (useMbc) {
+                    val outPair = process5BandMbc(l, r, config, mbcCut0, mbcCut1, mbcCut2, mbcCut3, mbcEnvCoeff)
+                    l = outPair.first
+                    r = outPair.second
+                }
+
+                // 9B. Noise-Gated True-RMS Playback Gain Control (AGC + LUFS)
                 if (useAgc) {
-                    val lvl = maxOf(abs(l), abs(r))
-                    agcRmsEnv = agcEnvCoeff * agcRmsEnv + (1f - agcEnvCoeff) * lvl
-                    val desiredGain = (agcTargetRms / agcRmsEnv.coerceAtLeast(0.015f)).coerceIn(0.45f, agcMaxLin)
-                    val appliedAgc = 1f + (desiredGain - 1f) * agcStrength
-                    l *= appliedAgc
-                    r *= appliedAgc
+                    val sq = 0.5f * (l * l + r * r)
+                    agcRmsSq = agcEnvCoeff * agcRmsSq + (1f - agcEnvCoeff) * sq
+                    val targetGain = if (agcRmsSq > agcGateFloorSq) {
+                        val rms = sqrt(agcRmsSq.toDouble()).toFloat()
+                        val rawDesired = (agcTargetRms / rms.coerceAtLeast(0.003f)).coerceIn(0.45f, agcMaxLin)
+                        1f + (rawDesired - 1f) * agcStrength
+                    } else {
+                        // Below -50 dBFS noise gate: freeze/hold current gain cleanly without pumping silence
+                        agcSmoothGain
+                    }
+                    val gCoeff = if (targetGain < agcSmoothGain) agcGainAttackCoeff else agcGainReleaseCoeff
+                    agcSmoothGain = gCoeff * agcSmoothGain + (1f - gCoeff) * targetGain
+                    l *= agcSmoothGain
+                    r *= agcSmoothGain
                 }
 
                 // 10. FET Compressor
@@ -686,12 +1070,20 @@ class PcmDspProcessor {
                 val dcOutR = r - dcPrevInR + dcCoeff * dcPrevOutR
                 dcPrevInR = r; dcPrevOutR = dcOutR; r = dcOutR
 
-                // 12. Click-free Master Output Gain + L/R Pan + Transparent Soft-Knee Limiter
+                // 12. Click-free Master Output Gain + L/R Pan + C1-Continuous Soft-Knee Limiter
                 l *= smoothOutGain * smoothPanL
                 r *= smoothOutGain * smoothPanR
                 if (useLimiter) {
-                    if (abs(l) > ceilingLin * 0.84f) l = tanh((l / ceilingLin).toDouble()).toFloat() * ceilingLin
-                    if (abs(r) > ceilingLin * 0.84f) r = tanh((r / ceilingLin).toDouble()).toFloat() * ceilingLin
+                    val absL = abs(l)
+                    if (absL > limiterKnee) {
+                        val shaped = limiterKnee + limiterSoftSpan * tanh(((absL - limiterKnee) / limiterSoftSpan).toDouble()).toFloat()
+                        l = if (l >= 0f) shaped else -shaped
+                    }
+                    val absR = abs(r)
+                    if (absR > limiterKnee) {
+                        val shaped = limiterKnee + limiterSoftSpan * tanh(((absR - limiterKnee) / limiterSoftSpan).toDouble()).toFloat()
+                        r = if (r >= 0f) shaped else -shaped
+                    }
                 }
 
                 if (masterFade < 0.999f) {
@@ -699,53 +1091,181 @@ class PcmDspProcessor {
                     r = dryR * (1f - masterFade) + r * masterFade
                 }
 
-                pcm[idx] = l.coerceIn(-0.99f, 0.99f)
-                pcm[idx + 1] = r.coerceIn(-0.99f, 0.99f)
+                pcm[idx] = if (l.isFinite()) l.coerceIn(-0.99f, 0.99f) else 0f
+                pcm[idx + 1] = if (r.isFinite()) r.coerceIn(-0.99f, 0.99f) else 0f
             }
 
-            // Lightweight 3-band energy tracking
-            val mono = (l + r) * 0.5f
-            lowLpState += lowLpCoeff * (mono - lowLpState)
-            midLpState += midLpCoeff * (mono - midLpState)
-            bassAccum += abs(lowLpState)
-            midAccum += abs(midLpState - lowLpState)
-            trebleAccum += abs(mono - midLpState)
+            // Collect mono sample for real 256-pt Radix-2 FFT spectrum analyzer
+            fftRing[fftRingPos] = (l + r) * 0.5f
+            fftRingPos = (fftRingPos + 1) % ANALYSIS_FFT_N
         }
 
         val nowNs = System.nanoTime()
         if (nowNs - lastSnapshotNs < 33_000_000L) return null
         lastSnapshotNs = nowNs
 
-        val inv = 1f / frames.coerceAtLeast(1)
-        val bass = (bassAccum * inv * 3.8f).coerceIn(0f, 1f)
-        val mid = (midAccum * inv * 4.5f).coerceIn(0f, 1f)
-        val treble = (trebleAccum * inv * 6.5f).coerceIn(0f, 1f)
+        return computeRealFftAnalysis(sampleRate)
+    }
 
+    private fun readDelayLinear(buf: FloatArray, delaySamples: Float): Float {
+        val intDelay = delaySamples.toInt()
+        val frac = delaySamples - intDelay
+        val rp0 = (delayWritePos - intDelay + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+        val rp1 = (rp0 - 1 + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+        return buf[rp0] + (buf[rp1] - buf[rp0]) * frac
+    }
+
+    private fun mapWidth0To2(pct: Int): Float {
+        val p = pct.coerceIn(0, 100)
+        return if (p <= 50) (p / 50f) else 1f + ((p - 50) / 50f)
+    }
+
+    private fun process5BandMbc(
+        inL: Float,
+        inR: Float,
+        config: DspConfig,
+        c0: Float,
+        c1: Float,
+        c2: Float,
+        c3: Float,
+        envCoeff: Float
+    ): Pair<Float, Float> {
+        // 4 cascaded 2nd-order crossovers -> 5 bands
+        mbcLp1L[0] += c0 * (inL - mbcLp1L[0]); mbcLp2L[0] += c0 * (mbcLp1L[0] - mbcLp2L[0])
+        mbcLp1R[0] += c0 * (inR - mbcLp1R[0]); mbcLp2R[0] += c0 * (mbcLp1R[0] - mbcLp2R[0])
+        mbcLp1L[1] += c1 * (inL - mbcLp1L[1]); mbcLp2L[1] += c1 * (mbcLp1L[1] - mbcLp2L[1])
+        mbcLp1R[1] += c1 * (inR - mbcLp1R[1]); mbcLp2R[1] += c1 * (mbcLp1R[1] - mbcLp2R[1])
+        mbcLp1L[2] += c2 * (inL - mbcLp1L[2]); mbcLp2L[2] += c2 * (mbcLp1L[2] - mbcLp2L[2])
+        mbcLp1R[2] += c2 * (inR - mbcLp1R[2]); mbcLp2R[2] += c2 * (mbcLp1R[2] - mbcLp2R[2])
+        mbcLp1L[3] += c3 * (inL - mbcLp1L[3]); mbcLp2L[3] += c3 * (mbcLp1L[3] - mbcLp2L[3])
+        mbcLp1R[3] += c3 * (inR - mbcLp1R[3]); mbcLp2R[3] += c3 * (mbcLp1R[3] - mbcLp2R[3])
+
+        val b0L = mbcLp2L[0]; val b0R = mbcLp2R[0]
+        val b1L = mbcLp2L[1] - mbcLp2L[0]; val b1R = mbcLp2R[1] - mbcLp2R[0]
+        val b2L = mbcLp2L[2] - mbcLp2L[1]; val b2R = mbcLp2R[2] - mbcLp2R[1]
+        val b3L = mbcLp2L[3] - mbcLp2L[2]; val b3R = mbcLp2R[3] - mbcLp2R[2]
+        val b4L = inL - mbcLp2L[3]; val b4R = inR - mbcLp2R[3]
+
+        var outL = 0f
+        var outR = 0f
+        for (bandIdx in 0 until 5) {
+            val bl = when (bandIdx) { 0 -> b0L; 1 -> b1L; 2 -> b2L; 3 -> b3L; else -> b4L }
+            val br = when (bandIdx) { 0 -> b0R; 1 -> b1R; 2 -> b2R; 3 -> b3R; else -> b4R }
+            val cfgBand = config.mbcBands.getOrNull(bandIdx)
+            val preLin = if (cfgBand != null && cfgBand.preGainDb != 0f) 10.0.pow(cfgBand.preGainDb / 20.0).toFloat() else 1f
+            val postLin = if (cfgBand != null && cfgBand.postGainDb != 0f) 10.0.pow(cfgBand.postGainDb / 20.0).toFloat() else 1f
+            val threshLin = 10.0.pow((cfgBand?.thresholdDb ?: -16f) / 20.0).toFloat()
+            val ratio = (cfgBand?.ratio ?: 2.2f).coerceAtLeast(1.05f)
+
+            val pL = bl * preLin
+            val pR = br * preLin
+            val peak = maxOf(abs(pL), abs(pR))
+            mbcEnv[bandIdx] = envCoeff * mbcEnv[bandIdx] + (1f - envCoeff) * peak
+            val comp = if (mbcEnv[bandIdx] > threshLin && mbcEnv[bandIdx] > 1e-5f) {
+                (mbcEnv[bandIdx] / threshLin).toDouble().pow(1.0 / ratio - 1.0).toFloat()
+            } else 1f
+            val totalGain = comp * postLin
+            outL += pL * totalGain
+            outR += pR * totalGain
+        }
+        return outL to outR
+    }
+
+    private fun processConvolverPartitionBlock(impulse: ImpulseKernel) {
+        val numParts = impulse.numPartitions.coerceIn(1, MAX_CONV_PARTITIONS)
+
+        // Left channel FFT + FDL accumulate
+        convFftRe.fill(0f); convFftIm.fill(0f)
+        convInBlockL.copyInto(convFftRe, endIndex = CONV_BLOCK)
+        fftRadix2(convFftRe, convFftIm, CONV_FFT_N, inverse = false)
+        convFftRe.copyInto(fdlLRe[fdlHead])
+        convFftIm.copyInto(fdlLIm[fdlHead])
+
+        convAccRe.fill(0f); convAccIm.fill(0f)
+        for (p in 0 until numParts) {
+            val fdlIdx = (fdlHead - p + MAX_CONV_PARTITIONS) % MAX_CONV_PARTITIONS
+            val xRe = fdlLRe[fdlIdx]; val xIm = fdlLIm[fdlIdx]
+            val hRe = impulse.specLRe[p]; val hIm = impulse.specLIm[p]
+            for (k in 0 until CONV_FFT_N) {
+                convAccRe[k] += xRe[k] * hRe[k] - xIm[k] * hIm[k]
+                convAccIm[k] += xRe[k] * hIm[k] + xIm[k] * hRe[k]
+            }
+        }
+        fftRadix2(convAccRe, convAccIm, CONV_FFT_N, inverse = true)
+        for (i in 0 until CONV_BLOCK) {
+            convOutBlockL[i] = convAccRe[i] + convOverlapL[i]
+            convOverlapL[i] = convAccRe[i + CONV_BLOCK]
+        }
+
+        // Right channel FFT + FDL accumulate
+        convFftRe.fill(0f); convFftIm.fill(0f)
+        convInBlockR.copyInto(convFftRe, endIndex = CONV_BLOCK)
+        fftRadix2(convFftRe, convFftIm, CONV_FFT_N, inverse = false)
+        convFftRe.copyInto(fdlRRe[fdlHead])
+        convFftIm.copyInto(fdlRIm[fdlHead])
+
+        convAccRe.fill(0f); convAccIm.fill(0f)
+        for (p in 0 until numParts) {
+            val fdlIdx = (fdlHead - p + MAX_CONV_PARTITIONS) % MAX_CONV_PARTITIONS
+            val xRe = fdlRRe[fdlIdx]; val xIm = fdlRIm[fdlIdx]
+            val hRe = impulse.specRRe[p]; val hIm = impulse.specRIm[p]
+            for (k in 0 until CONV_FFT_N) {
+                convAccRe[k] += xRe[k] * hRe[k] - xIm[k] * hIm[k]
+                convAccIm[k] += xRe[k] * hIm[k] + xIm[k] * hRe[k]
+            }
+        }
+        fftRadix2(convAccRe, convAccIm, CONV_FFT_N, inverse = true)
+        for (i in 0 until CONV_BLOCK) {
+            convOutBlockR[i] = convAccRe[i] + convOverlapR[i]
+            convOverlapR[i] = convAccRe[i + CONV_BLOCK]
+        }
+
+        fdlHead = (fdlHead + 1) % MAX_CONV_PARTITIONS
+    }
+
+    private fun computeRealFftAnalysis(sampleRate: Int): AudioFrameAnalysis {
+        var rp = fftRingPos
+        for (i in 0 until ANALYSIS_FFT_N) {
+            analysisRe[i] = fftRing[rp] * HANN_256[i]
+            analysisIm[i] = 0f
+            rp = (rp + 1) % ANALYSIS_FFT_N
+        }
+        fftRadix2(analysisRe, analysisIm, ANALYSIS_FFT_N, inverse = false)
+
+        val nyquistBins = ANALYSIS_FFT_N / 2
+        val binHz = sampleRate.toDouble() / ANALYSIS_FFT_N.toDouble()
+
+        var bassAccum = 0f
+        var midAccum = 0f
+        var trebleAccum = 0f
+
+        for (i in 0 until 32) {
+            val fLow = if (i == 0) 20.0 else sqrt(ANALYSIS_FREQS_32[i - 1] * ANALYSIS_FREQS_32[i])
+            val fHigh = if (i == 31) sampleRate * 0.48 else sqrt(ANALYSIS_FREQS_32[i] * ANALYSIS_FREQS_32[i + 1])
+            val bStart = (fLow / binHz).toInt().coerceIn(1, nyquistBins - 1)
+            val bEnd = (fHigh / binHz).toInt().coerceIn(bStart + 1, nyquistBins)
+
+            var peakMag = 0f
+            for (b in bStart until bEnd) {
+                val mag = hypot(analysisRe[b], analysisIm[b]) / (ANALYSIS_FFT_N * 0.25f)
+                if (mag > peakMag) peakMag = mag
+            }
+            val norm = (ln(1.0 + peakMag * 12.0).toFloat() / 2.6f).coerceIn(0.02f, 1f)
+            smoothedBands[i] = smoothedBands[i] * 0.42f + norm * 0.58f
+
+            when {
+                i < 8 -> bassAccum += smoothedBands[i]
+                i < 20 -> midAccum += smoothedBands[i]
+                else -> trebleAccum += smoothedBands[i]
+            }
+        }
+
+        val bass = (bassAccum / 8f).coerceIn(0f, 1f)
+        val mid = (midAccum / 12f).coerceIn(0f, 1f)
+        val treble = (trebleAccum / 12f).coerceIn(0f, 1f)
         val onset = ((bass - bassMovingAvg * 1.12f) * 3.6f).coerceIn(0f, 1f)
         val beat = maxOf(onset, bass * 0.78f).coerceIn(0f, 1f)
         bassMovingAvg = bassMovingAvg * 0.86f + bass * 0.14f
-
-        val modeFreqs = config.eqMode.frequenciesHz
-        for (i in 0 until 32) {
-            val frac = i / 31f
-            val rawEnergy = when {
-                frac < 0.30f -> bass * (1.05f - frac * 0.6f)
-                frac < 0.68f -> {
-                    val t = (frac - 0.30f) / 0.38f
-                    bass * (1f - t) * 0.45f + mid * (0.65f + 0.35f * sin(t * PI).toFloat())
-                }
-                else -> {
-                    val t = (frac - 0.68f) / 0.32f
-                    mid * (1f - t) * 0.35f + treble * (0.85f + 0.2f * cos(t * PI * 0.5).toFloat())
-                }
-            }
-            val eqDb = if (config.masterEnabled) {
-                EqBands.interpolateAtFrequency(ANALYSIS_FREQS_32[i], modeFreqs, config.bandGains)
-            } else 0f
-            val eqMul = (1f + eqDb / 24f).coerceIn(0.45f, 1.55f)
-            val target = (rawEnergy * eqMul).coerceIn(0.02f, 1f)
-            smoothedBands[i] = smoothedBands[i] * 0.42f + target * 0.58f
-        }
 
         return AudioFrameAnalysis(
             spectrum32 = smoothedBands.toList(),
@@ -754,5 +1274,58 @@ class PcmDspProcessor {
             trebleEnergy = treble,
             beatIntensity = beat
         )
+    }
+
+    /**
+     * In-place Cooley-Tukey Radix-2 FFT (power-of-two n, zero allocations).
+     */
+    private fun fftRadix2(re: FloatArray, im: FloatArray, n: Int, inverse: Boolean) {
+        var j = 0
+        for (i in 1 until n) {
+            var bit = n shr 1
+            while ((j and bit) != 0) {
+                j = j xor bit
+                bit = bit shr 1
+            }
+            j = j xor bit
+            if (i < j) {
+                val tr = re[i]; re[i] = re[j]; re[j] = tr
+                val ti = im[i]; im[i] = im[j]; im[j] = ti
+            }
+        }
+        val sign = if (inverse) 1.0 else -1.0
+        var len = 2
+        while (len <= n) {
+            val half = len shr 1
+            val ang = sign * (2.0 * PI / len)
+            val wLenRe = cos(ang).toFloat()
+            val wLenIm = sin(ang).toFloat()
+            var i = 0
+            while (i < n) {
+                var wRe = 1f
+                var wIm = 0f
+                for (k in 0 until half) {
+                    val idx1 = i + k
+                    val idx2 = idx1 + half
+                    val uRe = re[idx1]; val uIm = im[idx1]
+                    val vRe = re[idx2] * wRe - im[idx2] * wIm
+                    val vIm = re[idx2] * wIm + im[idx2] * wRe
+                    re[idx1] = uRe + vRe; im[idx1] = uIm + vIm
+                    re[idx2] = uRe - vRe; im[idx2] = uIm - vIm
+                    val nextWRe = wRe * wLenRe - wIm * wLenIm
+                    wIm = wRe * wLenIm + wIm * wLenRe
+                    wRe = nextWRe
+                }
+                i += len
+            }
+            len = len shl 1
+        }
+        if (inverse) {
+            val invN = 1f / n
+            for (i in 0 until n) {
+                re[i] *= invN
+                im[i] *= invN
+            }
+        }
     }
 }

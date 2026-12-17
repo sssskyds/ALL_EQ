@@ -436,6 +436,7 @@ private fun QuickPresetChip(
 ) {
     Surface(
         modifier = Modifier
+            .minimumInteractiveComponentSize()
             .clip(RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
             .testTag("quick_preset_${preset.id}"),

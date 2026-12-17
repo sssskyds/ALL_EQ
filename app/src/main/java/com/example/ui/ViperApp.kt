@@ -319,10 +319,12 @@ private fun MainTabContent(
             onOpenSavePreset = { viewModel.setSavePresetDialogVisible(true) },
             onSetDdcEnabled = viewModel::setDdcEnabled,
             onSelectDdc = viewModel::selectDdcProfile,
+            onDeleteCustomDdc = viewModel::deleteCustomDdc,
             onImportVdc = viewModel::importVdcUri,
             onSetConvolverEnabled = viewModel::setConvolverEnabled,
             onSetConvolverCrossChannel = viewModel::setConvolverCrossChannel,
             onSelectConvolver = viewModel::selectConvolverPreset,
+            onDeleteCustomConvolver = viewModel::deleteCustomConvolver,
             onImportIrs = viewModel::importIrsUri,
             modifier = modifier
         )

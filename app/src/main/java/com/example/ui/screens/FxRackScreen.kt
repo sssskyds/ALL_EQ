@@ -264,7 +264,19 @@ private fun ToneAndAnalogSection(uiState: ViperUiState, vm: ViperViewModel) {
         enabled = ce.xBassEnabled || ce.xWideEnabled || ce.bbeEnabled || ce.bbeVivaEnabled || ce.crystalizerEnabled || ce.am3dEnabled || ce.bongioviDpsEnabled,
         switchTag = "switch_classic_enhancers",
         badge = "UNLOCKED",
-        onToggle = { en -> vm.updateClassicEnhancers { it.copy(xBassEnabled = en, bbeEnabled = en, crystalizerEnabled = en) } }
+        onToggle = { en ->
+            vm.updateClassicEnhancers {
+                it.copy(
+                    xBassEnabled = en,
+                    xWideEnabled = en,
+                    bbeEnabled = en,
+                    bbeVivaEnabled = en,
+                    crystalizerEnabled = en,
+                    am3dEnabled = en,
+                    bongioviDpsEnabled = en
+                )
+            }
+        }
     ) {
         EnhancerToggleSlider("X-Bass", ce.xBassEnabled, ce.xBassLevel, ViperAmber, { e -> vm.updateClassicEnhancers { it.copy(xBassEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xBassLevel = v) } })
         EnhancerToggleSlider("X-Wide", ce.xWideEnabled, ce.xWideLevel, ViperCyan, { e -> vm.updateClassicEnhancers { it.copy(xWideEnabled = e) } }, { v -> vm.updateClassicEnhancers { it.copy(xWideLevel = v) } })
@@ -519,7 +531,11 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
         accentColor = ViperAmber,
         enabled = cfg.loudnessEnabled || cfg.limiterEnabled || cfg.channelPan != 0f,
         switchTag = "switch_master_gate",
-        onToggle = { en -> vm.setLoudnessEnabled(en); vm.setLimiterEnabled(en) }
+        onToggle = { en ->
+            vm.setLoudnessEnabled(en)
+            vm.setLimiterEnabled(en)
+            if (!en) vm.setChannelPan(0f)
+        }
     ) {
         LabeledStudioSlider("Output Volume Gain", String.format(Locale.US, "%+.1f dB", cfg.outputGainDb), cfg.outputGainDb, -12f..10f, ViperEmerald, "slider_output_gain") {
             if (!cfg.loudnessEnabled) vm.setLoudnessEnabled(true)
@@ -548,7 +564,9 @@ private fun NonRootRoutingSection(uiState: ViperUiState, vm: ViperViewModel) {
 
     val notificationLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
-    ) { vm.toggleForegroundService() }
+    ) { granted ->
+        if (granted) vm.toggleForegroundService()
+    }
 
     // Hi-Res Audio Bitrate & Zero-Glitch Engine Card
     Surface(

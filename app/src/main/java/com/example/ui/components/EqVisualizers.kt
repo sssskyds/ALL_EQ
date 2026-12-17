@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -312,7 +313,7 @@ fun PrecisionVerticalFader(
                     )
                 }
                 .pointerInput(bandIndex, padVPx) {
-                    detectDragGestures { change, _ ->
+                    detectVerticalDragGestures { change, _ ->
                         change.consume()
                         val usableH = (trackHeightPx - padVPx * 2f).coerceAtLeast(1f)
                         val norm = 1f - ((change.position.y - padVPx) / usableH).coerceIn(0f, 1f)

@@ -60,25 +60,34 @@ fun MonsterHaloVisualizerCanvas(
     fullBleed: Boolean = false,
     modifier: Modifier = Modifier
 ) {
-    val infiniteTransition = rememberInfiniteTransition(label = "halo_orbit")
-    val orbitAngle by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 3600, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "orbit_angle"
-    )
-    val idleBreath by infiniteTransition.animateFloat(
-        initialValue = 0.25f,
-        targetValue = 0.65f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 2200, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "idle_breath"
-    )
+    val orbitAngle: Float
+    val idleBreath: Float
+    if (config.enabled) {
+        val infiniteTransition = rememberInfiniteTransition(label = "halo_orbit")
+        val animatedOrbit by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 3600, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "orbit_angle"
+        )
+        val animatedBreath by infiniteTransition.animateFloat(
+            initialValue = 0.25f,
+            targetValue = 0.65f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 2200, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "idle_breath"
+        )
+        orbitAngle = animatedOrbit
+        idleBreath = animatedBreath
+    } else {
+        orbitAngle = 0f
+        idleBreath = 0f
+    }
 
     val paletteColors = config.palette.colorsArgb.map { Color(it) }
     val primaryColor = Color(telemetry.activeRgbHex)

@@ -4,6 +4,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
@@ -41,32 +42,30 @@ import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.log10
+import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 /**
  * Real-Time, Glitch-Free Non-Root ViPER4Android Audio DSP Engine backed by Android's AudioEffect HAL.
  *
- * Key Runtime Fixes:
- * 1. High AudioEffect priority (`1000`) + automatic `hasControl()` recovery prevents OEM system
- *    effects (e.g. iQOO DeepX / Monster Sound at priority 0) from stealing control.
- * 2. Instant live parameter updates via `setPostEqBandAllChannelsTo`, `setMbcBandAllChannelsTo`,
- *    and per-channel `setInputGainbyChannel(0/1)` — changes take effect IMMEDIATELY at runtime
- *    without ever needing to toggle DSP OFF/ON.
- * 3. True geometric upper cutoff frequencies for `DynamicsProcessing.EqBand` so every EQ band
- *    maps to its exact musical frequency center.
- * 4. Stages (`PostEq`, `Mbc`, `Limiter`) remain enabled with unity transparent values when inactive,
- *    eliminating Qualcomm/Vivo stage-toggle stalls.
- * 5. Immediate (0 ms) dispatch on first change + 16 ms coalescing for rapid slider drags.
+ * Runtime Stability & Accuracy Architecture:
+ * 1. Recursion-guarded control reclamation (`RECLAIM_COOLDOWN_MS`) prevents StackOverflowError when
+ *    OEM audio services refuse control handoff on Session #0.
+ * 2. True single-path processing: `setLocalPcmBusActive(true)` explicitly disables HAL effects on
+ *    `audioFxExecutor` so HybridAudioPlayer's 32-bit float DSP never double-processes through Session #0.
+ * 3. Thread-safe `Visualizer` lifecycle & multi-session `LinkedHashMap` tracking.
+ * 4. Exact logarithmic FFT bin mapping using `samplingRate / 1000.0` (Hz).
+ * 5. Eliminates compounded bass clipping by keeping `BassBoost` for API < 28 / no-DP fallback only.
  */
 class ViperAudioEngine(private val appContext: Context) {
 
     companion object {
         private const val AUDIO_EFFECT_PRIORITY = 1000
-        private val FIXED_HW_FREQS_31 = EqMode.ISO_31.frequenciesHz
+        private const val RECLAIM_COOLDOWN_MS = 2500L
+        private const val SLIDER_COALESCE_MS = 16L
 
-        // Android DynamicsProcessing.EqBand expects the UPPER cutoff frequency of each band.
-        // Computing geometric midpoints centers each band precisely on its ISO frequency.
+        private val FIXED_HW_FREQS_31 = EqMode.ISO_31.frequenciesHz
         private val FIXED_HW_CUTOFFS_31: FloatArray = FloatArray(FIXED_HW_FREQS_31.size) { i ->
             if (i < FIXED_HW_FREQS_31.lastIndex) {
                 sqrt(FIXED_HW_FREQS_31[i].toDouble() * FIXED_HW_FREQS_31[i + 1].toDouble()).toFloat()
@@ -74,8 +73,13 @@ class ViperAudioEngine(private val appContext: Context) {
                 20000f
             }
         }
-
-        private const val SLIDER_COALESCE_MS = 16L
+        private val ANALYSIS_FREQS_32 = DoubleArray(32) { i ->
+            25.0 * (800.0).pow(i / 31.0)
+        }
+        private val MEDIA_AUDIO_ATTRS: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
     }
 
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -105,10 +109,11 @@ class ViperAudioEngine(private val appContext: Context) {
     private val latestConvolverCurveRef = AtomicReference<List<Float>?>(null)
     private val pendingParamApply = AtomicBoolean(false)
     private val lastApplyTimeMs = AtomicLong(0L)
+    private val lastControlReclaimMs = AtomicLong(0L)
     private var lastAppliedGlobalMix: Boolean = true
 
-    @Volatile private var externalSessionId: Int? = null
-    @Volatile private var externalPackageName: String? = null
+    // Guarded exclusively on audioFxExecutor
+    private val activeExternalSessions = LinkedHashMap<Int, String>()
     @Volatile private var localPcmBusActive: Boolean = false
     private var isReceiversRegistered = false
     @Volatile private var wantSystemVisualizer = false
@@ -132,21 +137,27 @@ class ViperAudioEngine(private val appContext: Context) {
 
             when (action) {
                 AudioEffect.ACTION_OPEN_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    externalSessionId = sessionId
-                    externalPackageName = pkg
+                    val pkgName = pkg ?: "Media Player"
+                    if (!audioFxExecutor.isShutdown) {
+                        audioFxExecutor.execute {
+                            activeExternalSessions.remove(sessionId)
+                            activeExternalSessions[sessionId] = pkgName
+                            if (!localPcmBusActive) {
+                                attachToBestSessionOnFxThread(forceReclaim = true)
+                            }
+                        }
+                    }
                     if (pkg != null) {
                         onExternalAppOpened?.invoke(pkg)
                     }
-                    if (!localPcmBusActive) {
-                        scheduleAttachToBestSession(forceReclaim = true)
-                    }
                 }
                 AudioEffect.ACTION_CLOSE_AUDIO_EFFECT_CONTROL_SESSION -> {
-                    if (externalSessionId == sessionId) {
-                        externalSessionId = null
-                        externalPackageName = null
-                        if (!localPcmBusActive) {
-                            scheduleAttachToBestSession(forceReclaim = false)
+                    if (!audioFxExecutor.isShutdown) {
+                        audioFxExecutor.execute {
+                            val removed = activeExternalSessions.remove(sessionId)
+                            if (removed != null && currentSessionId == sessionId && !localPcmBusActive) {
+                                attachToBestSessionOnFxThread(forceReclaim = false)
+                            }
                         }
                     }
                 }
@@ -185,37 +196,44 @@ class ViperAudioEngine(private val appContext: Context) {
     }
 
     /**
-     * When the built-in 32-bit Float HybridAudioPlayer is playing, its own PcmDspProcessor
-     * handles 100% of EQ, Bass, Clarity, Convolver, Reverb, Spatial, and Dynamics in-line.
-     * We avoid attaching duplicate HAL effects onto the local track session (preventing both
-     * double-processing and 96/192 kHz Direct-output HAL bypasses).
+     * When the built-in 32-bit Float HybridAudioPlayer is playing, disable any Session #0
+     * HAL effects on `audioFxExecutor` so DSP runs strictly once inside PcmDspProcessor.
      */
     fun setLocalPcmBusActive(active: Boolean, sessionId: Int = 0, bitrateLabel: String = "") {
         localPcmBusActive = active
         if (active) {
+            if (!audioFxExecutor.isShutdown) {
+                audioFxExecutor.execute {
+                    bypassAllHalEffectsOnFxThread()
+                }
+            }
             _diagnostics.value = _diagnostics.value.copy(
                 isAttached = true,
                 attachedSessionId = sessionId,
                 sessionLabel = "32-bit Hi-Res PCM Bus #$sessionId",
                 activeEngineType = "Native 32-bit Float DSP ($bitrateLabel)",
-                statusMessage = "Direct 32-bit Float DSP active — zero latency, zero double-processing"
+                statusMessage = "Direct 32-bit Float DSP active — single-path zero double-processing"
             )
         } else {
             scheduleAttachToBestSession(forceReclaim = true)
         }
     }
 
-    fun setSystemVisualizerEnabled(enabled: Boolean): Boolean {
+    fun setSystemVisualizerEnabled(enabled: Boolean, onResult: (Boolean) -> Unit = {}) {
         wantSystemVisualizer = enabled
-        val sid = currentSessionId
-        if (!enabled) {
-            audioFxExecutor.execute { releaseSystemVisualizer() }
-            return false
+        if (audioFxExecutor.isShutdown) {
+            onResult(false)
+            return
         }
-        return if (sid >= 0) {
-            attachSystemVisualizer(sid)
-        } else {
-            attachSystemVisualizer(0)
+        audioFxExecutor.execute {
+            if (!enabled) {
+                releaseSystemVisualizer()
+                onResult(false)
+            } else {
+                val sid = currentSessionId.takeIf { it >= 0 } ?: 0
+                val attached = attachSystemVisualizer(sid)
+                onResult(attached)
+            }
         }
     }
 
@@ -230,10 +248,12 @@ class ViperAudioEngine(private val appContext: Context) {
         val globalModeChanged = lastAppliedGlobalMix != config.globalMixMode
         lastAppliedGlobalMix = config.globalMixMode
         latestConfigRef.set(config)
-        if (ddcProfile != null) latestDdcCurveRef.set(ddcProfile.correction10BandDb)
-        if (convolverPreset != null) latestConvolverCurveRef.set(convolverPreset.eqSignature10Band)
+        latestDdcCurveRef.set(ddcProfile?.correction10BandDb)
+        latestConvolverCurveRef.set(convolverPreset?.eqSignature10Band)
 
-        if (globalModeChanged && !localPcmBusActive && externalSessionId == null) {
+        if (localPcmBusActive) return
+
+        if (globalModeChanged && activeExternalSessions.isEmpty()) {
             scheduleAttachToBestSession(forceReclaim = true)
             return
         }
@@ -254,7 +274,7 @@ class ViperAudioEngine(private val appContext: Context) {
                 audioFxExecutor.execute {
                     pendingParamApply.set(false)
                     lastApplyTimeMs.set(System.currentTimeMillis())
-                    applyAllParametersOnFxThread()
+                    applyAllParametersOnFxThread(allowControlReclaim = true)
                 }
             }
         } else if (pendingParamApply.compareAndSet(false, true)) {
@@ -263,7 +283,7 @@ class ViperAudioEngine(private val appContext: Context) {
                 {
                     pendingParamApply.set(false)
                     lastApplyTimeMs.set(System.currentTimeMillis())
-                    applyAllParametersOnFxThread()
+                    applyAllParametersOnFxThread(allowControlReclaim = true)
                 },
                 waitMs,
                 TimeUnit.MILLISECONDS
@@ -272,9 +292,17 @@ class ViperAudioEngine(private val appContext: Context) {
     }
 
     fun refreshOutputRoute() {
-        val outputs = runCatching {
-            audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList()
-        }.getOrNull().orEmpty()
+        val activeOutputs = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            runCatching { audioManager.getAudioDevicesForAttributes(MEDIA_AUDIO_ATTRS) }
+                .getOrNull()
+                .orEmpty()
+        } else emptyList()
+
+        val outputs = activeOutputs.ifEmpty {
+            runCatching { audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).toList() }
+                .getOrNull()
+                .orEmpty()
+        }
 
         val (route, deviceName) = resolveActiveRoute(outputs)
         _detectedRoute.value = route
@@ -325,15 +353,20 @@ class ViperAudioEngine(private val appContext: Context) {
     }
 
     private fun attachToBestSessionOnFxThread(forceReclaim: Boolean) {
+        if (localPcmBusActive) return
+
         val cfg = latestConfigRef.get()
-        val extSid = externalSessionId
+        val latestExtEntry = activeExternalSessions.entries.lastOrNull()
+        val extSid = latestExtEntry?.key
+        val extPkg = latestExtEntry?.value
+
         val targetSession: Int
         val label: String
 
         when {
             extSid != null && extSid > 0 -> {
                 targetSession = extSid
-                val cleanPkg = externalPackageName?.substringAfterLast('.') ?: "Media Player"
+                val cleanPkg = extPkg?.substringAfterLast('.') ?: "Media Player"
                 label = "App Session ($cleanPkg #$targetSession)"
             }
             cfg.globalMixMode -> {
@@ -347,6 +380,7 @@ class ViperAudioEngine(private val appContext: Context) {
                     attachedSessionId = -1,
                     sessionLabel = "Waiting for Media Player",
                     activeEngineType = "Standby (Session Hook)",
+                    activeExternalApp = null,
                     statusMessage = "Play music in any app or load a local track"
                 )
                 return
@@ -362,16 +396,16 @@ class ViperAudioEngine(private val appContext: Context) {
         if (!forceReclaim && targetSession == currentSessionId && hasLiveControl) {
             _diagnostics.value = _diagnostics.value.copy(
                 sessionLabel = label,
-                activeExternalApp = externalPackageName
+                activeExternalApp = extPkg
             )
-            applyAllParametersOnFxThread()
+            applyAllParametersOnFxThread(allowControlReclaim = false)
             return
         }
 
-        attachToSessionOnFxThread(targetSession, label)
+        attachToSessionOnFxThread(targetSession, label, extPkg)
     }
 
-    private fun attachToSessionOnFxThread(sessionId: Int, label: String) {
+    private fun attachToSessionOnFxThread(sessionId: Int, label: String, extPkg: String?) {
         releaseEffectsOnFxThread()
         currentSessionId = sessionId
 
@@ -389,7 +423,6 @@ class ViperAudioEngine(private val appContext: Context) {
                     true, FIXED_HW_FREQS_31.size,  // Fixed 31-band ISO Post-EQ
                     true                           // Hardware Master Limiter
                 )
-                // High priority ensures OEM system effects at priority 0 cannot steal control
                 val dp = DynamicsProcessing(AUDIO_EFFECT_PRIORITY, sessionId, builder.build())
                 dynamicsProcessing = dp
                 dpStagesInitialized = false
@@ -423,7 +456,6 @@ class ViperAudioEngine(private val appContext: Context) {
             true
         }.getOrDefault(false)
 
-        // PresetReverb is only safely usable on non-zero sessions or HALs supporting output-mix reverb
         val revReady = runCatching {
             presetReverb = PresetReverb(AUDIO_EFFECT_PRIORITY, sessionId)
             true
@@ -452,7 +484,7 @@ class ViperAudioEngine(private val appContext: Context) {
                 virtualizerAvailable = virtReady,
                 loudnessAvailable = loudReady,
                 reverbAvailable = revReady,
-                activeExternalApp = externalPackageName,
+                activeExternalApp = extPkg,
                 statusMessage = if (attached) {
                     "Live non-root DSP active on $label"
                 } else {
@@ -461,7 +493,8 @@ class ViperAudioEngine(private val appContext: Context) {
             )
         }
 
-        applyAllParametersOnFxThread()
+        // allowControlReclaim = false guarantees zero recursive loops!
+        applyAllParametersOnFxThread(allowControlReclaim = false)
     }
 
     private fun attachSystemVisualizer(sessionId: Int): Boolean {
@@ -477,7 +510,7 @@ class ViperAudioEngine(private val appContext: Context) {
                     override fun onWaveFormDataCapture(v: Visualizer?, waveform: ByteArray?, samplingRate: Int) = Unit
                     override fun onFftDataCapture(v: Visualizer?, fft: ByteArray?, samplingRate: Int) {
                         if (fft != null && fft.size >= 64) {
-                            processSystemFft(fft)
+                            processSystemFft(fft, samplingRate)
                         }
                     }
                 },
@@ -491,16 +524,27 @@ class ViperAudioEngine(private val appContext: Context) {
         }.getOrDefault(false)
     }
 
-    private fun processSystemFft(fft: ByteArray) {
+    private fun processSystemFft(fft: ByteArray, samplingRateMilliHz: Int) {
         val bins = fft.size / 2
+        // Android Visualizer passes samplingRate in milliHz (e.g. 48000000 = 48 kHz)
+        val sampleRateHz = if (samplingRateMilliHz > 200_000) {
+            (samplingRateMilliHz / 1000.0).coerceIn(8000.0, 192000.0)
+        } else {
+            samplingRateMilliHz.toDouble().coerceIn(8000.0, 192000.0)
+        }
+        val binHz = sampleRateHz / fft.size.toDouble()
+
         val spectrum = FloatArray(32)
         var bassSum = 0f
         var midSum = 0f
         var trebleSum = 0f
 
         for (i in 0 until 32) {
-            val startBin = ((i.toFloat() / 32f) * (i.toFloat() / 32f) * (bins - 2)).toInt().coerceIn(1, bins - 2)
-            val endBin = (((i + 1).toFloat() / 32f) * ((i + 1).toFloat() / 32f) * (bins - 1)).toInt().coerceIn(startBin + 1, bins - 1)
+            val fLow = if (i == 0) 20.0 else sqrt(ANALYSIS_FREQS_32[i - 1] * ANALYSIS_FREQS_32[i])
+            val fHigh = if (i == 31) sampleRateHz * 0.48 else sqrt(ANALYSIS_FREQS_32[i] * ANALYSIS_FREQS_32[i + 1])
+            val startBin = (fLow / binHz).toInt().coerceIn(1, bins - 2)
+            val endBin = (fHigh / binHz).toInt().coerceIn(startBin + 1, bins - 1)
+
             var magSum = 0f
             var count = 0
             for (b in startBin until endBin) {
@@ -544,12 +588,26 @@ class ViperAudioEngine(private val appContext: Context) {
         systemVisualizer = null
     }
 
-    private fun applyAllParametersOnFxThread() {
+    private fun bypassAllHalEffectsOnFxThread() {
+        runCatching { dynamicsProcessing?.enabled = false }
+        lastSentMasterEnabled = false
+        runCatching { legacyEqualizer?.enabled = false }
+        runCatching { bassBoost?.enabled = false }
+        runCatching { virtualizer?.enabled = false }
+        runCatching { loudnessEnhancer?.enabled = false }
+        runCatching { presetReverb?.enabled = false }
+    }
+
+    private fun applyAllParametersOnFxThread(allowControlReclaim: Boolean) {
+        if (localPcmBusActive) {
+            bypassAllHalEffectsOnFxThread()
+            return
+        }
+
         val cfg = latestConfigRef.get()
         val active = cfg.masterEnabled
         val effectiveGains31 = computeCompositeEqCurve(cfg, FIXED_HW_FREQS_31)
 
-        // Compute gentle average positive boost for non-destructive auto headroom
         var posSum = 0f
         for (g in effectiveGains31) {
             if (g > 0f) posSum += g
@@ -562,9 +620,20 @@ class ViperAudioEngine(private val appContext: Context) {
             if (dp != null && active) {
                 val hasCtrl = runCatching { dp.hasControl() }.getOrDefault(false)
                 if (!hasCtrl) {
-                    // System effect stole control — immediately reclaim transparently!
-                    attachToSessionOnFxThread(currentSessionId.coerceAtLeast(0), _diagnostics.value.sessionLabel)
-                    return
+                    val now = System.currentTimeMillis()
+                    if (allowControlReclaim && now - lastControlReclaimMs.get() >= RECLAIM_COOLDOWN_MS) {
+                        lastControlReclaimMs.set(now)
+                        attachToSessionOnFxThread(
+                            currentSessionId.coerceAtLeast(0),
+                            _diagnostics.value.sessionLabel,
+                            activeExternalSessions[currentSessionId]
+                        )
+                        return
+                    } else {
+                        _diagnostics.value = _diagnostics.value.copy(
+                            statusMessage = "OEM audio effect holds Session #$currentSessionId priority; use local player/Synth for direct 32F DSP"
+                        )
+                    }
                 }
             }
 
@@ -577,8 +646,6 @@ class ViperAudioEngine(private val appContext: Context) {
                             lastSentMasterEnabled = false
                         }
                     } else {
-                        // First-time stage initialization (all 3 stages permanently enabled so runtime
-                        // band updates commit immediately on Qualcomm/Vivo HALs without toggling DSP!)
                         if (!dpStagesInitialized) {
                             val initEq = DynamicsProcessing.Eq(true, true, FIXED_HW_FREQS_31.size)
                             for (i in FIXED_HW_FREQS_31.indices) {
@@ -599,13 +666,11 @@ class ViperAudioEngine(private val appContext: Context) {
                             dpStagesInitialized = true
                             lastSentMasterEnabled = true
                         } else {
-                            // Ensure enabled before pushing live band updates
                             if (!effect.enabled || lastSentMasterEnabled != true) {
                                 effect.enabled = true
                                 lastSentMasterEnabled = true
                             }
 
-                            // Push LIVE per-band Post-EQ updates directly to HAL (commits immediately!)
                             for (i in FIXED_HW_FREQS_31.indices) {
                                 val g = effectiveGains31[i].coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
                                 val prev = lastSentEq31[i]
@@ -618,21 +683,16 @@ class ViperAudioEngine(private val appContext: Context) {
                                 }
                             }
 
-                            // Push LIVE per-band 5-Band MBC updates (unity transparent when inactive)
                             for (i in 0 until 5) {
                                 effect.setMbcBandAllChannelsTo(i, buildMbcBand(cfg, i))
                             }
 
-                            // Push LIVE per-channel Output Gain + AGC + L/R Pan
                             applyChannelGainsAndPan(effect, cfg, avgPosBoostDb)
-
-                            // Push LIVE Master Gate Limiter
                             effect.setLimiterAllChannelsTo(buildLimiter(cfg))
                         }
                     }
                 }
                 if (result.isFailure && active) {
-                    // Recover cleanly if mediaserver invalidated the native AudioEffect handle
                     dpStagesInitialized = false
                     lastSentEq31.fill(Float.NaN)
                 }
@@ -657,22 +717,27 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 3. Hardware BassBoost (complementary tactile low-end weight — scaled cleanly to avoid clipping)
+        // 3. Hardware BassBoost — only on fallback HALs without DynamicsProcessing to avoid +17-20dB double bass
         bassBoost?.let { bb ->
             runCatching {
-                val xBass = if (cfg.classicEnhancers.xBassEnabled) cfg.classicEnhancers.xBassLevel else 0
-                val dynBass = if (cfg.dynamicSystemEnabled) cfg.dynamicBassPct / 2 else 0
-                val vBass = if (cfg.bassEnabled) cfg.bassStrength else 0
-                val combinedBass = (vBass + xBass * 0.45f + dynBass * 0.40f).coerceIn(0f, 100f)
-                val enableBass = active && combinedBass > 1f
-                bb.enabled = enableBass
-                if (enableBass && bb.strengthSupported) {
-                    val scale = when (cfg.bassMode) {
-                        BassMode.NATURAL -> 0.45f
-                        BassMode.PURE_BASS_PLUS -> 0.58f
-                        BassMode.SUBWOOFER -> 0.72f
+                val dpHandlesBass = (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && dynamicsProcessing != null)
+                if (dpHandlesBass) {
+                    if (bb.enabled) bb.enabled = false
+                } else {
+                    val xBass = if (cfg.classicEnhancers.xBassEnabled) cfg.classicEnhancers.xBassLevel else 0
+                    val dynBass = if (cfg.dynamicSystemEnabled) cfg.dynamicBassPct / 2 else 0
+                    val vBass = if (cfg.bassEnabled) cfg.bassStrength else 0
+                    val combinedBass = (vBass + xBass * 0.45f + dynBass * 0.40f).coerceIn(0f, 100f)
+                    val enableBass = active && combinedBass > 1f
+                    bb.enabled = enableBass
+                    if (enableBass && bb.strengthSupported) {
+                        val scale = when (cfg.bassMode) {
+                            BassMode.NATURAL -> 0.45f
+                            BassMode.PURE_BASS_PLUS -> 0.58f
+                            BassMode.SUBWOOFER -> 0.72f
+                        }
+                        bb.setStrength((combinedBass * 10f * scale).roundToInt().coerceIn(0, 800).toShort())
                     }
-                    bb.setStrength((combinedBass * 10f * scale).roundToInt().coerceIn(0, 800).toShort())
                 }
             }
         }
@@ -696,7 +761,7 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 5. Fallback LoudnessEnhancer (only used if DynamicsProcessing is unavailable)
+        // 5. Fallback LoudnessEnhancer (only when DynamicsProcessing unavailable)
         loudnessEnhancer?.let { le ->
             runCatching {
                 val useLoud = active && cfg.loudnessEnabled && cfg.outputGainDb > 0.1f && dynamicsProcessing == null
@@ -707,7 +772,7 @@ class ViperAudioEngine(private val appContext: Context) {
             }
         }
 
-        // 6. Hardware PresetReverb (respects ReverbSpace & Wet Signal level)
+        // 6. Hardware PresetReverb
         presetReverb?.let { rev ->
             runCatching {
                 val enableRev = active && cfg.reverbEnabled && cfg.reverbSpace != ReverbSpace.NONE && cfg.reverbWetSignal > 0
@@ -725,25 +790,34 @@ class ViperAudioEngine(private val appContext: Context) {
         }
         val mbcActive = cfg.mbcEnabled || cfg.eqMode.isDynamic || cfg.agcEnabled || cfg.fetCompressor.enabled
         if (!mbcActive) {
-            // Transparent unity pass-through (keeps MBC stage live without causing HAL toggle stalls)
             return DynamicsProcessing.MbcBand(
-                true,
-                band.cutoffHz,
-                10f,
-                100f,
-                1.0f,
-                0.0f,
-                0.0f,
-                -90.0f,
-                1.0f,
-                0.0f,
-                0.0f
+                true, band.cutoffHz, 10f, 100f, 1.0f, 0.0f, 0.0f, -90.0f, 1.0f, 0.0f, 0.0f
             )
         }
 
-        val dynBand = if (cfg.eqMode.isDynamic) cfg.dynamicEqBands.getOrNull(index * 2) else null
+        // Combine both even and odd adjacent Dynamic EQ bands into this MBC band so no band is ignored
+        val dynEven = if (cfg.eqMode.isDynamic) cfg.dynamicEqBands.getOrNull(index * 2) else null
+        val dynOdd = if (cfg.eqMode.isDynamic) cfg.dynamicEqBands.getOrNull(index * 2 + 1) else null
+        val dynThresh = when {
+            dynEven != null && dynOdd != null -> (dynEven.thresholdDb + dynOdd.thresholdDb) * 0.5f
+            dynEven != null -> dynEven.thresholdDb
+            dynOdd != null -> dynOdd.thresholdDb
+            else -> 0f
+        }
+        val dynAttack = when {
+            dynEven != null && dynOdd != null -> (dynEven.attackMs + dynOdd.attackMs) * 0.5f
+            dynEven != null -> dynEven.attackMs
+            dynOdd != null -> dynOdd.attackMs
+            else -> 15f
+        }
+        val dynRelease = when {
+            dynEven != null && dynOdd != null -> (dynEven.releaseMs + dynOdd.releaseMs) * 0.5f
+            dynEven != null -> dynEven.releaseMs
+            dynOdd != null -> dynOdd.releaseMs
+            else -> 120f
+        }
+
         val baseThresh = if (cfg.mbcEnabled) band.thresholdDb else 0f
-        val dynThresh = dynBand?.thresholdDb ?: 0f
         val agcThresh = if (cfg.agcEnabled) (cfg.agcMaxOutputDb - 14f - cfg.agcStrength.factor * 6f) else 0f
         val fetThresh = if (cfg.fetCompressor.enabled) cfg.fetCompressor.thresholdDb else 0f
 
@@ -757,19 +831,19 @@ class ViperAudioEngine(private val appContext: Context) {
 
         val attackMs = when {
             cfg.fetCompressor.enabled -> cfg.fetCompressor.attackMs
-            dynBand != null -> dynBand.attackMs
+            cfg.eqMode.isDynamic -> dynAttack
             else -> 8f
         }.coerceIn(0.5f, 100f)
 
         val releaseMs = when {
             cfg.fetCompressor.enabled -> cfg.fetCompressor.releaseMs
-            dynBand != null -> dynBand.releaseMs
+            cfg.eqMode.isDynamic -> dynRelease
             else -> 100f
         }.coerceIn(10f, 400f)
 
         val agcGainDb = if (cfg.agcEnabled) {
             val maxDb = (20.0 * log10(cfg.agcMaxGainX.coerceIn(1, 16).toDouble())).toFloat()
-            (maxDb * 0.35f * cfg.agcStrength.factor).coerceIn(0f, 6.5f)
+            (maxDb * 0.35f * cfg.agcStrength.factor).coerceIn(0f, 8.5f)
         } else 0f
 
         val postGain = (
@@ -806,14 +880,7 @@ class ViperAudioEngine(private val appContext: Context) {
         }.coerceIn(-12f, -0.2f)
 
         return DynamicsProcessing.Limiter(
-            true,
-            true,
-            0,
-            1.2f,
-            55f,
-            14f,
-            threshold,
-            0f
+            true, true, 0, 1.2f, 55f, 14f, threshold, 0f
         )
     }
 
@@ -824,14 +891,12 @@ class ViperAudioEngine(private val appContext: Context) {
     ) {
         val lufsOffset = if (cfg.agcEnabled) ((cfg.targetLufs + 14f) * 0.55f) else 0f
         val explicitGain = if (cfg.loudnessEnabled) cfg.outputGainDb else 0f
-        // Gentle headroom only when overall spectral boost is very heavy — never cancels out bass/EQ punch!
         val gentleHeadroom = if (cfg.autoHeadroomProtection && avgPosBoostDb > 3.5f) {
             -((avgPosBoostDb - 3.5f) * 0.40f).coerceIn(0f, 2.5f)
         } else 0f
 
         val baseGainDb = (explicitGain + lufsOffset + gentleHeadroom).coerceIn(-12f, 10f)
         val pan = cfg.channelPan.coerceIn(-1f, 1f)
-        // Smooth stereo balance attenuation in dB (0 dB on dominant side, up to -18 dB on opposite side)
         val leftPanDb = if (pan > 0.02f) -(pan * 18f) else 0f
         val rightPanDb = if (pan < -0.02f) -(-pan * 18f) else 0f
 
@@ -839,11 +904,6 @@ class ViperAudioEngine(private val appContext: Context) {
         effect.setInputGainbyChannel(1, (baseGainDb + rightPanDb).coerceIn(-24f, 10f))
     }
 
-    /**
-     * Composes the unified target frequency curve onto the fixed 31-band ISO grid so EVERY tonal
-     * module (EQ, DDC, Convolver, ViPER Bass, ViPER Clarity, VSE, Dynamic System, Tube 6N1J,
-     * AnalogX, Classic Enhancers, Speaker Opt, Cure Tech+) reflects accurately and audibly at runtime.
-     */
     private fun computeCompositeEqCurve(cfg: DspConfig, targetFreqs: List<Int>): List<Float> {
         val userFreqs = cfg.eqMode.frequenciesHz
         val anchor10 = EqBands.frequenciesHz
@@ -860,17 +920,14 @@ class ViperAudioEngine(private val appContext: Context) {
                 EqBands.interpolateAtFrequency(hz, userFreqs, cfg.bandGains)
             }
 
-            // ViPER-DDC headphone correction
             if (cfg.ddcEnabled && ddc != null) {
                 g += EqBands.interpolateAtFrequency(hz, anchor10, ddc)
             }
 
-            // Convolver impulse tonal signature
             if (cfg.convolverEnabled && conv != null) {
                 g += EqBands.interpolateAtFrequency(hz, anchor10, conv)
             }
 
-            // ViPER Bass (distinct Natural / Pure Bass+ / Subwoofer response centered on bassFrequencyHz)
             if (cfg.bassEnabled && cfg.bassStrength > 0) {
                 val factor = cfg.bassStrength / 100f
                 val targetHz = cfg.bassFrequencyHz.toDouble()
@@ -886,7 +943,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // ViPER Clarity (distinct Natural vocal / OZone+ sparkle / XHiFi ultra-detail curves)
             if (cfg.clarityEnabled && cfg.clarityBoost > 0) {
                 val factor = cfg.clarityBoost / 100f
                 g += when (cfg.clarityMode) {
@@ -896,7 +952,7 @@ class ViperAudioEngine(private val appContext: Context) {
                         else -> 0f
                     }
                     ClarityMode.OZONE_PLUS -> when {
-                        hz in 220.0..420.0 -> -1.2f * factor // De-mud lower mids for crispness
+                        hz in 220.0..420.0 -> -1.2f * factor
                         hz >= 3000.0 -> 6.2f * factor
                         else -> 0f
                     }
@@ -908,14 +964,12 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // Spectrum Extension (VSE) upper-harmonic air restoration
             if (cfg.vseEnabled && cfg.vseStrength > 0 && hz >= 5000.0) {
                 val vseFactor = cfg.vseStrength / 100f
                 val slope = ((hz - 5000.0) / 11000.0).coerceIn(0.25, 1.0).toFloat()
                 g += 5.2f * vseFactor * slope
             }
 
-            // Dynamic System listening device profile
             if (cfg.dynamicSystemEnabled) {
                 val dev = cfg.dynamicSystemDevice
                 val dynFactor = 0.45f + (cfg.dynamicBassPct / 100f) * 0.75f
@@ -923,7 +977,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 if (hz >= 4000.0) g += dev.highLiftDb * 0.85f
             }
 
-            // Tube Simulator (6N1J) psychoacoustic vacuum-tube warmth on external apps
             if (cfg.tube6n1jEnabled) {
                 g += when {
                     hz in 100.0..380.0 -> 2.2f
@@ -933,7 +986,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // AnalogX Class-A amp tonal warmth on external apps
             if (cfg.analogXEnabled) {
                 val drive = cfg.analogXLevel.drive
                 g += when {
@@ -944,7 +996,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // Classic Enhancers (X-Bass, BBE Exciter, Crystalizer, AM3D, Bongiovi DPS)
             if (ce.xBassEnabled && hz <= 130.0) g += 4.6f * (ce.xBassLevel / 100f)
             if (ce.bbeEnabled && (hz in 75.0..160.0 || hz >= 3200.0)) g += 3.6f * (ce.bbeLevel / 100f)
             if (ce.crystalizerEnabled && (hz <= 90.0 || hz >= 4500.0)) g += 4.0f * (ce.crystalizerLevel / 100f)
@@ -959,7 +1010,6 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // Speaker Optimization (dedicated clarity & micro-speaker protection)
             if (cfg.speakerOptimizationEnabled && isSpeakerRoute) {
                 g += when {
                     hz <= 60.0 -> -2.5f
@@ -969,14 +1019,15 @@ class ViperAudioEngine(private val appContext: Context) {
                 }
             }
 
-            // Cure Tech+ Auditory System Protection (softens ear-fatiguing highs)
             if (cfg.cureTechEnabled && hz >= 4000.0) {
-                g += cfg.cureTechLevel.hfRollDb
+                g += configCureRoll(cfg)
             }
 
             g.coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
         }
     }
+
+    private fun configCureRoll(cfg: DspConfig): Float = cfg.cureTechLevel.hfRollDb
 
     private fun releaseEffectsOnFxThread() {
         releaseSystemVisualizer()

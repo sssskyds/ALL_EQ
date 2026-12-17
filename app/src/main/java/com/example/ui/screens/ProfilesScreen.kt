@@ -99,10 +99,12 @@ fun ProfilesScreen(
     onOpenSavePreset: () -> Unit,
     onSetDdcEnabled: (Boolean) -> Unit,
     onSelectDdc: (String) -> Unit,
+    onDeleteCustomDdc: (String) -> Unit,
     onImportVdc: (Uri) -> Unit,
     onSetConvolverEnabled: (Boolean) -> Unit,
     onSetConvolverCrossChannel: (Int) -> Unit,
     onSelectConvolver: (ConvolverPreset) -> Unit,
+    onDeleteCustomConvolver: (String) -> Unit,
     onImportIrs: (Uri) -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -138,11 +140,11 @@ fun ProfilesScreen(
     ) {
         // Sub-Tab Selector (Presets / ViPER-DDC / Convolver)
         item {
-            Row(
+            LazyRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                ProfileSubTab.entries.forEach { tab ->
+                items(ProfileSubTab.entries) { tab ->
                     ModeChip(
                         label = tab.label,
                         selected = subTab == tab,
@@ -276,7 +278,8 @@ fun ProfilesScreen(
                     DdcProfileCard(
                         profile = ddc,
                         isSelected = cfg.ddcEnabled && cfg.selectedDdcId == ddc.id,
-                        onSelect = { onSelectDdc(ddc.id) }
+                        onSelect = { onSelectDdc(ddc.id) },
+                        onDelete = if (ddc.isCustom) { { onDeleteCustomDdc(ddc.id) } } else null
                     )
                 }
             }
@@ -338,7 +341,8 @@ fun ProfilesScreen(
                     ConvolverCard(
                         preset = conv,
                         isSelected = cfg.convolverEnabled && cfg.selectedConvolverId == conv.id,
-                        onSelect = { onSelectConvolver(conv) }
+                        onSelect = { onSelectConvolver(conv) },
+                        onDelete = if (conv.isCustom) { { onDeleteCustomConvolver(conv.id) } } else null
                     )
                 }
             }
@@ -418,7 +422,12 @@ private fun PresetProfileCard(
 }
 
 @Composable
-private fun DdcProfileCard(profile: DdcProfile, isSelected: Boolean, onSelect: () -> Unit) {
+private fun DdcProfileCard(
+    profile: DdcProfile,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onDelete: (() -> Unit)? = null
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -447,12 +456,22 @@ private fun DdcProfileCard(profile: DdcProfile, isSelected: Boolean, onSelect: (
                 accentColor = ViperCyan,
                 modifier = Modifier.width(86.dp).height(42.dp)
             )
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_ddc_${profile.id}")) {
+                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete custom DDC", tint = ViperCoral)
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun ConvolverCard(preset: ConvolverPreset, isSelected: Boolean, onSelect: () -> Unit) {
+private fun ConvolverCard(
+    preset: ConvolverPreset,
+    isSelected: Boolean,
+    onSelect: () -> Unit,
+    onDelete: (() -> Unit)? = null
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -486,6 +505,11 @@ private fun ConvolverCard(preset: ConvolverPreset, isSelected: Boolean, onSelect
                 accentColor = ViperAmber,
                 modifier = Modifier.width(84.dp).height(42.dp)
             )
+            if (onDelete != null) {
+                IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_convolver_${preset.id}")) {
+                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete custom IRS", tint = ViperCoral)
+                }
+            }
         }
     }
 }

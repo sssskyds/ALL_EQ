@@ -22,12 +22,14 @@ import com.example.model.HaloRgbConfig
 import com.example.model.HaloRgbTelemetry
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import java.lang.reflect.Method
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
@@ -35,17 +37,6 @@ import kotlin.math.sin
 
 /**
  * Dedicated controller for the iQOO 13 Dynamic Light (Monster Halo RGB) music visualizer.
- *
- * Implements a glitch-free, non-root iQOO 13 strategy:
- * 1) **App Notification Beat Mode (Primary Hardware Trigger for iQOO 13)**:
- *    Posts silent, non-vibrating, zero-ducking transient notifications on a dedicated
- *    `IMPORTANCE_DEFAULT` NotificationChannel (`viperfx_iqoo_halo_beat_pulse`) timed to prominent
- *    music beats. When the user enables ViperFX EQ under
- *    `Settings -> Dynamic Effects -> Dynamic Light -> Notifications -> Notification Apps`,
- *    each beat pulse lights up the rear Monster Halo RGB ring without disturbing audio playback.
- * 2) **60-FPS On-Screen Monster Halo Visualizer Telemetry**:
- *    Computes live Bass/Mid/Treble energy and RGB palette transitions for the in-app Halo canvas.
- * 3) **Optional Legacy `vivo_light_service` Binder Bridge & 1-Tap iQOO Dynamic Light Settings Deep-Link**.
  */
 class IqooDynamicLightController(private val appContext: Context) {
 
@@ -58,15 +49,41 @@ class IqooDynamicLightController(private val appContext: Context) {
         appContext.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
     private val pulseScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val pulseLock = Any()
+    private var activePulseJob: Job? = null
 
+    @Volatile
     private var lightServiceBinder: IBinder? = null
+
+    @Volatile
     private var lightManagerObj: Any? = null
-    private var lastHardwarePushMs: Long = 0L
+
+    @Volatile
+    private var cachedLightMethod: Method? = null
+
+    private val lastHardwarePushMs = AtomicLong(0L)
+    private val lastFrameTimeNs = AtomicLong(0L)
+
+    @Volatile
     private var animationTick: Float = 0f
 
     private val lastBeatPulseMs = AtomicLong(0L)
     private val totalBeatPulses = AtomicInteger(0)
+
+    @Volatile
     private var prevBeatLevel: Float = 0f
+
+    @Volatile
+    private var smoothedBass: Float = 0f
+
+    @Volatile
+    private var smoothedMid: Float = 0f
+
+    @Volatile
+    private var smoothedTreble: Float = 0f
+
+    @Volatile
+    private var smoothedBeat: Float = 0f
 
     private val _telemetry = MutableStateFlow(HaloRgbTelemetry())
     val telemetry: StateFlow<HaloRgbTelemetry> = _telemetry.asStateFlow()
@@ -119,6 +136,14 @@ class IqooDynamicLightController(private val appContext: Context) {
         }
     }
 
+    fun refreshPermissionStatus() {
+        val ready = hasNotificationPermission()
+        _telemetry.value = _telemetry.value.copy(
+            notificationChannelReady = ready,
+            hardwareSyncActive = ready || (lightManagerObj != null || lightServiceBinder != null)
+        )
+    }
+
     @SuppressLint("PrivateApi")
     fun probeHardware() {
         ensureSilentBeatChannel()
@@ -129,10 +154,9 @@ class IqooDynamicLightController(private val appContext: Context) {
             brand.contains("vivo", ignoreCase = true) ||
             manufacturer.contains("vivo", ignoreCase = true) ||
             model.contains("iqoo", ignoreCase = true) ||
-            model.contains("I2401", ignoreCase = true) || // iQOO 13 Global / India
-            model.contains("V2408A", ignoreCase = true)   // iQOO 13 CN
+            model.contains("I2401", ignoreCase = true) ||
+            model.contains("V2408A", ignoreCase = true)
 
-        // Safely probe vivo_light_service Binder via reflection (optional fallback)
         val binder = runCatching {
             val smClass = Class.forName("android.os.ServiceManager")
             val getService = smClass.getMethod("getService", String::class.java)
@@ -140,8 +164,16 @@ class IqooDynamicLightController(private val appContext: Context) {
         }.getOrNull()
 
         val sysObj = runCatching {
+            @SuppressLint("WrongConstant")
             appContext.getSystemService("vivo_light_service")
         }.getOrNull()
+
+        cachedLightMethod = sysObj?.javaClass?.methods?.firstOrNull { m ->
+            (m.name.contains("startLight", ignoreCase = true) || m.name.contains("setLight", ignoreCase = true)) &&
+                m.parameterTypes.size == 2 &&
+                m.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                m.parameterTypes[1] == Int::class.javaPrimitiveType
+        }
 
         lightServiceBinder = binder
         lightManagerObj = sysObj
@@ -170,12 +202,15 @@ class IqooDynamicLightController(private val appContext: Context) {
     /**
      * Feeds real-time audio analysis frames into the Monster Halo RGB color engine and fires
      * asynchronous, rate-limited silent notifications on prominent music beats for iQOO 13.
-     *
-     * Never blocks the audio thread or causes playback glitches.
      */
     fun onAudioFrame(analysis: AudioFrameAnalysis, config: HaloRgbConfig) {
         if (!config.enabled) {
             prevBeatLevel = 0f
+            smoothedBass = 0f
+            smoothedMid = 0f
+            smoothedTreble = 0f
+            smoothedBeat = 0f
+            lastFrameTimeNs.set(0L)
             _telemetry.value = _telemetry.value.copy(
                 bassEnergy = 0f,
                 midEnergy = 0f,
@@ -186,12 +221,28 @@ class IqooDynamicLightController(private val appContext: Context) {
         }
 
         val sens = (config.sensitivity / 50f).coerceIn(0.35f, 2.2f)
-        val bass = (analysis.bassEnergy * sens).coerceIn(0f, 1f)
-        val mid = (analysis.midEnergy * sens).coerceIn(0f, 1f)
-        val treble = (analysis.trebleEnergy * sens).coerceIn(0f, 1f)
-        val beat = (analysis.beatIntensity * sens).coerceIn(0f, 1f)
+        val rawBass = (analysis.bassEnergy * sens).coerceIn(0f, 1f)
+        val rawMid = (analysis.midEnergy * sens).coerceIn(0f, 1f)
+        val rawTreble = (analysis.trebleEnergy * sens).coerceIn(0f, 1f)
+        val rawBeat = (analysis.beatIntensity * sens).coerceIn(0f, 1f)
 
-        animationTick += 0.06f + beat * 0.14f
+        // Apply user-configured Pulse Decay Speed (10% = slow lingering glow, 100% = crisp fast decay)
+        val decayRate = (0.14f + (config.decaySpeed.coerceIn(10, 100) / 100f) * 0.72f)
+        val bass = if (rawBass >= smoothedBass) rawBass else smoothedBass * (1f - decayRate) + rawBass * decayRate
+        val mid = if (rawMid >= smoothedMid) rawMid else smoothedMid * (1f - decayRate) + rawMid * decayRate
+        val treble = if (rawTreble >= smoothedTreble) rawTreble else smoothedTreble * (1f - decayRate) + rawTreble * decayRate
+        val beat = if (rawBeat >= smoothedBeat) rawBeat else smoothedBeat * (1f - decayRate) + rawBeat * decayRate
+        smoothedBass = bass
+        smoothedMid = mid
+        smoothedTreble = treble
+        smoothedBeat = beat
+
+        // Time-normalized animation phase advancement (independent of 43Hz Synth vs 20Hz System Visualizer)
+        val nowNs = System.nanoTime()
+        val prevNs = lastFrameTimeNs.getAndSet(nowNs)
+        val dtSec = if (prevNs == 0L) 0.022f else ((nowNs - prevNs) * 1e-9f).coerceIn(0.004f, 0.1f)
+        animationTick = (animationTick + dtSec * (2.6f + beat * 5.2f)) % 10_000f
+
         val rgbColor = computeHaloColor(config.patternMode, config.palette, bass, mid, treble, beat, animationTick)
 
         _telemetry.value = _telemetry.value.copy(
@@ -205,7 +256,7 @@ class IqooDynamicLightController(private val appContext: Context) {
         // 1. Primary iQOO 13 Hardware Trigger: App Notification Beat Mode
         if (config.notificationBeatMode) {
             val threshold = (config.beatTriggerThresholdPct / 100f).coerceIn(0.25f, 0.95f)
-            val isRisingBeat = beat >= threshold && (beat >= prevBeatLevel * 0.92f || bass >= threshold)
+            val isRisingBeat = rawBeat >= threshold && (rawBeat >= prevBeatLevel * 0.92f || rawBass >= threshold)
             if (isRisingBeat) {
                 val now = System.currentTimeMillis()
                 val cooldown = config.beatCooldownMs.coerceIn(550, 3500).toLong()
@@ -213,19 +264,19 @@ class IqooDynamicLightController(private val appContext: Context) {
                 if (now - prevMs >= cooldown && lastBeatPulseMs.compareAndSet(prevMs, now)) {
                     triggerNotificationBeatPulse(
                         rgbHex = rgbColor,
-                        beatStrength = beat,
+                        beatStrength = rawBeat,
                         forceTest = false
                     )
                 }
             }
         }
-        prevBeatLevel = prevBeatLevel * 0.65f + beat * 0.35f
+        prevBeatLevel = prevBeatLevel * 0.65f + rawBeat * 0.35f
 
-        // 2. Optional legacy vivo_light_service Binder bridge (if explicitly enabled by user)
-        if (config.hardwareDynamicLightSync && (lightManagerObj != null || lightServiceBinder != null)) {
+        // 2. Optional vivo_light_service Manager bridge (only if reflective light method exists)
+        if (config.hardwareDynamicLightSync && lightManagerObj != null && cachedLightMethod != null) {
             val now = System.currentTimeMillis()
-            if (now - lastHardwarePushMs >= 50L) {
-                lastHardwarePushMs = now
+            val prevPush = lastHardwarePushMs.get()
+            if (now - prevPush >= 50L && lastHardwarePushMs.compareAndSet(prevPush, now)) {
                 pulseScope.launch {
                     pushToVivoLightService(rgbColor, config.brightness, beat)
                 }
@@ -234,10 +285,10 @@ class IqooDynamicLightController(private val appContext: Context) {
     }
 
     /**
-     * Fires an asynchronous, completely silent, zero-vibration, auto-expiring notification pulse
-     * on `CHANNEL_BEAT_PULSE`. Because iQOO 13's Dynamic Light App Notification mode watches for
-     * incoming notifications from selected apps, cancelling & re-posting triggers the rear Halo LED
-     * cleanly on beats without interrupting or ducking music audio.
+     * Fires an asynchronous, silent, zero-vibration, auto-expiring notification pulse on
+     * `CHANNEL_BEAT_PULSE`. Notice we intentionally do NOT set `.setSilent(true)` on individual
+     * notifications while keeping the NotificationChannel silent & non-vibrating: this ensures
+     * OriginOS / FuntouchOS registers the event to light the rear Dynamic Light without audio ducking.
      */
     fun triggerNotificationBeatPulse(
         rgbHex: Long = _telemetry.value.activeRgbHex,
@@ -265,48 +316,51 @@ class IqooDynamicLightController(private val appContext: Context) {
             lastPulseTimestampMs = ts
         )
 
-        pulseScope.launch {
-            runCatching {
-                // Clear previous transient pulse briefly so iQOO 13 registers a fresh notification event
-                notificationManager.cancel(BEAT_NOTIFICATION_ID)
-                delay(28L)
+        synchronized(pulseLock) {
+            activePulseJob?.cancel()
+            activePulseJob = pulseScope.launch {
+                runCatching {
+                    notificationManager.cancel(BEAT_NOTIFICATION_ID)
+                    delay(28L)
 
-                val title = if (forceTest) "iQOO 13 Halo Test Pulse" else "Monster Halo Beat Pulse"
-                val text = if (forceTest) {
-                    "Rear Dynamic Light test pulse triggered silently"
-                } else {
-                    "Beat #$count • Energy $pct% • Silent Hi-Res Sync"
+                    val title = if (forceTest) "iQOO 13 Halo Test Pulse" else "Monster Halo Beat Pulse"
+                    val text = if (forceTest) {
+                        "Rear Dynamic Light test pulse triggered silently"
+                    } else {
+                        "Beat #$count • Energy $pct% • Silent Hi-Res Sync"
+                    }
+
+                    val builder = NotificationCompat.Builder(appContext, CHANNEL_BEAT_PULSE)
+                        .setSmallIcon(R.drawable.ic_viper_notification)
+                        .setContentTitle(title)
+                        .setContentText(text)
+                        .setColor(argbInt)
+                        .setSound(null)
+                        .setVibrate(longArrayOf(0L))
+                        .setOngoing(false)
+                        .setAutoCancel(true)
+                        .setOnlyAlertOnce(false)
+                        .setTimeoutAfter(750L)
+                        .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+                        .setCategory(NotificationCompat.CATEGORY_STATUS)
+                        .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+                    notificationManager.notify(BEAT_NOTIFICATION_ID, builder.build())
                 }
-
-                val builder = NotificationCompat.Builder(appContext, CHANNEL_BEAT_PULSE)
-                    .setSmallIcon(R.mipmap.ic_launcher)
-                    .setContentTitle(title)
-                    .setContentText(text)
-                    .setColor(argbInt)
-                    .setSilent(true)
-                    .setSound(null)
-                    .setVibrate(longArrayOf(0L))
-                    .setOngoing(false)
-                    .setAutoCancel(true)
-                    .setOnlyAlertOnce(false)
-                    .setTimeoutAfter(750L)
-                    .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-                    .setCategory(NotificationCompat.CATEGORY_STATUS)
-                    .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
-
-                notificationManager.notify(BEAT_NOTIFICATION_ID, builder.build())
             }
         }
         return true
     }
 
     /**
-     * Immediately clears any transient beat pulse notification when playback stops.
+     * Cancels any queued beat pulse coroutine and immediately clears any transient beat notification.
      */
     fun cancelBeatNotification() {
-        pulseScope.launch {
-            runCatching { notificationManager.cancel(BEAT_NOTIFICATION_ID) }
+        synchronized(pulseLock) {
+            activePulseJob?.cancel()
+            activePulseJob = null
         }
+        runCatching { notificationManager.cancel(BEAT_NOTIFICATION_ID) }
     }
 
     private fun computeHaloColor(
@@ -368,19 +422,11 @@ class IqooDynamicLightController(private val appContext: Context) {
 
     private fun pushToVivoLightService(argb: Long, brightnessPct: Int, beat: Float) {
         val mgr = lightManagerObj ?: return
+        val method = cachedLightMethod ?: return
         runCatching {
             val rgbInt = (argb and 0x00FFFFFFL).toInt()
-            val methods = mgr.javaClass.methods
-            val setLightMethod = methods.firstOrNull { m ->
-                (m.name.contains("startLight", ignoreCase = true) || m.name.contains("setLight", ignoreCase = true)) &&
-                    m.parameterTypes.size == 2 &&
-                    m.parameterTypes[0] == Int::class.javaPrimitiveType &&
-                    m.parameterTypes[1] == Int::class.javaPrimitiveType
-            }
-            if (setLightMethod != null) {
-                val level = ((brightnessPct * (0.4f + beat * 0.6f)).toInt()).coerceIn(10, 100)
-                setLightMethod.invoke(mgr, rgbInt, level)
-            }
+            val level = ((brightnessPct * (0.4f + beat * 0.6f)).toInt()).coerceIn(10, 100)
+            method.invoke(mgr, rgbInt, level)
         }
     }
 
@@ -388,10 +434,6 @@ class IqooDynamicLightController(private val appContext: Context) {
         _telemetry.value = _telemetry.value.copy(systemVisualizerAttached = attached)
     }
 
-    /**
-     * Opens iQOO 13's native Dynamic Light settings menu so the user can add ViperFX EQ under
-     * Dynamic Light -> Notifications -> Notification Apps.
-     */
     fun openIqooDynamicLightSettings(context: Context): String {
         val candidateIntents = listOf(
             Intent().setComponent(ComponentName("com.android.settings", "com.vivo.settings.vlight.VivoLightSettingsActivity")),

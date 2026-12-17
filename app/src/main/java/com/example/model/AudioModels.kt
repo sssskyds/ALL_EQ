@@ -1,5 +1,6 @@
 package com.example.model
 
+import java.util.Locale
 import kotlin.math.ln
 
 enum class OutputRoute(val label: String, val shortLabel: String) {
@@ -68,7 +69,7 @@ enum class EqMode(
             when {
                 hz >= 10000 -> "${hz / 1000}k"
                 hz >= 1000 && hz % 1000 == 0 -> "${hz / 1000}k"
-                hz >= 1000 -> String.format("%.1fk", hz / 1000f)
+                hz >= 1000 -> String.format(Locale.US, "%.1fk", hz / 1000f)
                 else -> "$hz"
             }
         }
@@ -283,7 +284,7 @@ data class SoundPreset(
     val name: String,
     val subtitle: String,
     val category: PresetCategory,
-    val bandGains: List<Float>, // 10-band canonical anchor curve (resampled cleanly for 15/20/25/31 bands)
+    val bandGains: List<Float>, // Canonical anchor curve matching eqMode (default 10-band FIR)
     val bassEnabled: Boolean = false,
     val bassMode: BassMode = BassMode.NATURAL,
     val bassStrength: Int = 35,
@@ -294,7 +295,8 @@ data class SoundPreset(
     val outputGainDb: Float = 0f,
     val reverbEnabled: Boolean = false,
     val reverbSpace: ReverbSpace = ReverbSpace.NONE,
-    val isCustom: Boolean = false
+    val isCustom: Boolean = false,
+    val eqMode: EqMode = EqMode.FIR_10
 )
 
 data class DspConfig(
