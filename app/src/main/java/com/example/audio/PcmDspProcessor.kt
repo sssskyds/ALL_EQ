@@ -127,10 +127,16 @@ class PcmDspProcessor {
     private val lastOvGains = FloatArray(OVERLAY_BANDS) { Float.NaN }
     private var lastOvSampleRate = -1
 
-    // 3. Delay buffers for Haas / Flanger / Chorus
+    // 3. Dedicated Delay buffers for Modulation FX (Flanger / Chorus) & isolated Haas Differential Surround
     private val delayBufL = FloatArray(MAX_DELAY_SAMPLES)
     private val delayBufR = FloatArray(MAX_DELAY_SAMPLES)
     private var delayWritePos = 0
+
+    private val haasBufL = FloatArray(MAX_DELAY_SAMPLES)
+    private val haasBufR = FloatArray(MAX_DELAY_SAMPLES)
+    private var haasWritePos = 0
+    private var haasCrossLpL = 0f
+    private var haasCrossLpR = 0f
 
     // 4. Convolver: Time-Domain short ring + Partitioned FFT Overlap-Add state + Custom Cache
     private val shortConvRingL = FloatArray(BUILT_IN_TAPS)
@@ -190,11 +196,17 @@ class PcmDspProcessor {
     private val vheDelayL = FloatArray(MAX_VHE_LEN)
     private val vheDelayR = FloatArray(MAX_VHE_LEN)
     private var vhePos = 0
+    private var vheLpL = 0f
+    private var vheLpR = 0f
 
     private val phStageL = FloatArray(4)
     private val phStageR = FloatArray(4)
     private var phPrevOutL = 0f
     private var phPrevOutR = 0f
+
+    private var prevUseHaas = false
+    private var prevUseVhe = false
+    private var prevModFx = ModulationEffect.OFF
 
     // 9. DC-blocker & Cure Tech+ states
     private var dcPrevInL = 0f; private var dcPrevOutL = 0f
@@ -264,17 +276,32 @@ class PcmDspProcessor {
         }
     }
 
+    private fun clearModBuffers() {
+        delayBufL.fill(0f); delayBufR.fill(0f); delayWritePos = 0
+        phStageL.fill(0f); phStageR.fill(0f); phPrevOutL = 0f; phPrevOutR = 0f
+    }
+
+    private fun clearHaasBuffers() {
+        haasBufL.fill(0f); haasBufR.fill(0f); haasWritePos = 0
+        haasCrossLpL = 0f; haasCrossLpR = 0f
+    }
+
+    private fun clearVheBuffers() {
+        vheDelayL.fill(0f); vheDelayR.fill(0f); vhePos = 0
+        vheLpL = 0f; vheLpR = 0f
+    }
+
     fun resetStates() {
         eqZ1L.fill(0f); eqZ2L.fill(0f); eqZ1R.fill(0f); eqZ2R.fill(0f); eqEnv.fill(0f)
         dynBandLp.fill(0f)
         ovZ1L.fill(0f); ovZ2L.fill(0f); ovZ1R.fill(0f); ovZ2R.fill(0f)
-        delayBufL.fill(0f); delayBufR.fill(0f); delayWritePos = 0
+        clearModBuffers()
+        clearHaasBuffers()
+        clearVheBuffers()
         clearConvolverFftState()
         clearReverbBuffers()
         mbcLp1L.fill(0f); mbcLp1R.fill(0f); mbcLp2L.fill(0f); mbcLp2R.fill(0f); mbcEnv.fill(0f)
         imgLowL = 0f; imgLowR = 0f; imgMidL = 0f; imgMidR = 0f
-        vheDelayL.fill(0f); vheDelayR.fill(0f); vhePos = 0
-        phStageL.fill(0f); phStageR.fill(0f); phPrevOutL = 0f; phPrevOutR = 0f
         dcPrevInL = 0f; dcPrevOutL = 0f; dcPrevInR = 0f; dcPrevOutR = 0f
         crossLpL = 0f; crossLpR = 0f
         subHarmLpL = 0f; subHarmLpR = 0f
@@ -282,6 +309,7 @@ class PcmDspProcessor {
         exciterHpPrevInR = 0f; exciterHpPrevOutR = 0f
         agcRmsSq = 0.02f; agcSmoothGain = 1f; fetEnvelope = 0f
         fftRing.fill(0f); fftRingPos = 0
+        prevUseHaas = false; prevUseVhe = false; prevModFx = ModulationEffect.OFF
     }
 
     private fun clearReverbBuffers() {
@@ -729,6 +757,18 @@ class PcmDspProcessor {
             clearConvolverFftState()
             lastLoadedConvolverId = activeImpulse.id
         }
+        if (config.modulationEffect != prevModFx) {
+            clearModBuffers()
+            prevModFx = config.modulationEffect
+        }
+        if (!config.differentialSurroundEnabled && prevUseHaas) {
+            clearHaasBuffers()
+        }
+        prevUseHaas = config.differentialSurroundEnabled
+        if (!config.vheEnabled && prevUseVhe) {
+            clearVheBuffers()
+        }
+        prevUseVhe = config.vheEnabled
 
         val avgPosBoostDb = updateBiquadBanks(config, sampleRate, ddcCurve10, isSpeakerRoute)
 
@@ -907,8 +947,9 @@ class PcmDspProcessor {
         val axNorm = axDrive.toDouble().pow(0.88).toFloat()
 
         val useHaas = config.differentialSurroundEnabled
+        val haasHpCoeff = (1.0 - exp(-2.0 * PI * 280.0 / sr)).toFloat().coerceIn(0.01f, 0.45f)
         val modFx = config.modulationEffect
-        val useDelayLine = useHaas || modFx != ModulationEffect.OFF
+        val useModDelay = modFx != ModulationEffect.OFF
         val useCure = config.cureTechEnabled
         val cureCf = config.cureTechLevel.crossfeed
         val useFet = fet.enabled
@@ -931,8 +972,9 @@ class PcmDspProcessor {
         val imgMidW = (mapWidth0To2(config.imagerMidWidth) * imgMult).coerceIn(0f, 2.6f)
         val imgHighW = (mapWidth0To2(config.imagerHighWidth) * imgMult).coerceIn(0f, 2.8f)
 
-        // VHE+ dedicated early-reflection room width parameters
+        // VHE+ dedicated early-reflection room width parameters (high-passed >250 Hz)
         val useVhe = config.vheEnabled
+        val vheHpCoeff = (1.0 - exp(-2.0 * PI * 250.0 / sr)).toFloat().coerceIn(0.01f, 0.40f)
         val vheLenL = ((6.5f + config.vheQuality.level * 1.6f) * sr * 0.001).toInt().coerceIn(24, MAX_VHE_LEN - 1)
         val vheLenR = ((9.2f + config.vheQuality.level * 1.9f) * sr * 0.001).toInt().coerceIn(24, MAX_VHE_LEN - 1)
         val vheMix = ((0.14f + config.vheQuality.level * 0.07f) * surroundMult).coerceIn(0.08f, 0.55f)
@@ -1071,94 +1113,104 @@ class PcmDspProcessor {
                     r = (tanh((r * axDrive).toDouble()).toFloat() / axNorm) * axMakeup
                 }
 
-                // 5. Shared delay line: True Haas Differential Surround + Resonant Flanger / Chorus / 4-Stage Phaser
-                if (useDelayLine) {
+                // 5A. Modulation FX (Resonant Flanger / Slow Chorus / 4-Stage Phaser / Robot)
+                if (useModDelay) {
                     val rawL = l
                     val rawR = r
                     var fbInL = rawL
                     var fbInR = rawR
 
-                    if (modFx != ModulationEffect.OFF) {
-                        val lfo = sin(lfoPhase).toFloat()
-                        lfoPhase += lfoInc
-                        if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
+                    val lfo = sin(lfoPhase).toFloat()
+                    lfoPhase += lfoInc
+                    if (lfoPhase > 2.0 * PI) lfoPhase -= 2.0 * PI
 
-                        when (modFx) {
-                            ModulationEffect.FLANGE, ModulationEffect.INVERT_FLANGE -> {
-                                val delaySamps = ((16f + (lfo * 0.5f + 0.5f) * 210f * modDepth.coerceAtMost(1.0f)) * srScale)
-                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
-                                val sign = if (modFx == ModulationEffect.INVERT_FLANGE) -1f else 1f
-                                val dL = readDelayLinear(delayBufL, delaySamps)
-                                val dR = readDelayLinear(delayBufR, delaySamps)
-                                val fb = (0.45f * modDepth.coerceAtMost(1.1f)).coerceIn(0f, 0.52f)
-                                fbInL = (rawL + sign * fb * dL).coerceIn(-1.4f, 1.4f)
-                                fbInR = (rawR + sign * fb * dR).coerceIn(-1.4f, 1.4f)
-                                val wetAmt = (0.72f * modDepth.coerceIn(0.25f, 1.25f))
-                                l = (rawL + sign * wetAmt * dL) * 0.68f
-                                r = (rawR + sign * wetAmt * dR) * 0.68f
-                            }
-                            ModulationEffect.SLOW_CHORUS -> {
-                                val dLF = ((380f + (lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
-                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
-                                val dRF = ((460f + (-lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
-                                    .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
-                                val chL = readDelayLinear(delayBufL, dLF)
-                                val chR = readDelayLinear(delayBufR, dRF)
-                                val wetAmt = (0.62f * modDepth.coerceIn(0.25f, 1.25f))
-                                l = rawL * 0.62f + chL * wetAmt
-                                r = rawR * 0.62f + chR * wetAmt
-                            }
-                            ModulationEffect.PHASE_SHIFT, ModulationEffect.INVERT_PHASE_SHIFT -> {
-                                val coeff = (0.18f + (lfo * 0.5f + 0.5f) * 0.70f * modDepth).coerceIn(0.08f, 0.90f)
-                                val fb = (0.50f * modDepth.coerceAtMost(1.15f)).coerceIn(0f, 0.62f)
-                                var vL = rawL + fb * phPrevOutL
-                                var vR = rawR + fb * phPrevOutR
-                                for (st in 0 until 4) {
-                                    val yL = -coeff * vL + phStageL[st]; phStageL[st] = vL + coeff * yL; vL = yL
-                                    val yR = -coeff * vR + phStageR[st]; phStageR[st] = vR + coeff * yR; vR = yR
-                                }
-                                phPrevOutL = vL.coerceIn(-1.4f, 1.4f)
-                                phPrevOutR = vR.coerceIn(-1.4f, 1.4f)
-                                val sign = if (modFx == ModulationEffect.INVERT_PHASE_SHIFT) -1f else 1f
-                                val wetAmt = (0.78f * modDepth.coerceIn(0.25f, 1.20f))
-                                l = (rawL * 0.68f + sign * vL * wetAmt) * 0.72f
-                                r = (rawR * 0.68f + sign * vR * wetAmt) * 0.72f
-                            }
-                            ModulationEffect.ROBOT_1 -> {
-                                robotPhase1 += (2.0 * PI * 92.0) / sr
-                                if (robotPhase1 > 2.0 * PI) robotPhase1 -= 2.0 * PI
-                                val carrier = sin(robotPhase1).toFloat()
-                                val dryMix = (1f - modDepth * 0.68f).coerceAtLeast(0.05f)
-                                val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
-                                l = rawL * dryMix + (rawL * carrier) * wetMix
-                                r = rawR * dryMix + (rawR * carrier) * wetMix
-                            }
-                            ModulationEffect.ROBOT_2 -> {
-                                robotPhase1 += (2.0 * PI * 138.0) / sr
-                                robotPhase2 += (2.0 * PI * 276.0) / sr
-                                if (robotPhase1 > 2.0 * PI) robotPhase1 -= 2.0 * PI
-                                if (robotPhase2 > 2.0 * PI) robotPhase2 -= 2.0 * PI
-                                val carrier = 0.65f * sin(robotPhase1).toFloat() + 0.35f * cos(robotPhase2).toFloat()
-                                val dryMix = (1f - modDepth * 0.65f).coerceAtLeast(0.05f)
-                                val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
-                                l = rawL * dryMix + (rawL * carrier) * wetMix
-                                r = rawR * dryMix + (rawR * carrier) * wetMix
-                            }
-                            ModulationEffect.OFF -> Unit
+                    when (modFx) {
+                        ModulationEffect.FLANGE, ModulationEffect.INVERT_FLANGE -> {
+                            val delaySamps = ((16f + (lfo * 0.5f + 0.5f) * 210f * modDepth.coerceAtMost(1.0f)) * srScale)
+                                .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
+                            val sign = if (modFx == ModulationEffect.INVERT_FLANGE) -1f else 1f
+                            val dL = readDelayLinear(delayBufL, delaySamps)
+                            val dR = readDelayLinear(delayBufR, delaySamps)
+                            val fb = (0.45f * modDepth.coerceAtMost(1.1f)).coerceIn(0f, 0.52f)
+                            fbInL = (rawL + sign * fb * dL).coerceIn(-1.4f, 1.4f)
+                            fbInR = (rawR + sign * fb * dR).coerceIn(-1.4f, 1.4f)
+                            val wetAmt = (0.72f * modDepth.coerceIn(0.25f, 1.25f))
+                            l = (rawL + sign * wetAmt * dL) * 0.68f
+                            r = (rawR + sign * wetAmt * dR) * 0.68f
                         }
+                        ModulationEffect.SLOW_CHORUS -> {
+                            val dLF = ((380f + (lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
+                                .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
+                            val dRF = ((460f + (-lfo * 0.5f + 0.5f) * 340f * modDepth.coerceAtMost(1.1f)) * srScale)
+                                .coerceIn(1f, (MAX_DELAY_SAMPLES - 3).toFloat())
+                            val chL = readDelayLinear(delayBufL, dLF)
+                            val chR = readDelayLinear(delayBufR, dRF)
+                            val wetAmt = (0.62f * modDepth.coerceIn(0.25f, 1.25f))
+                            l = rawL * 0.62f + chL * wetAmt
+                            r = rawR * 0.62f + chR * wetAmt
+                        }
+                        ModulationEffect.PHASE_SHIFT, ModulationEffect.INVERT_PHASE_SHIFT -> {
+                            val coeff = (0.18f + (lfo * 0.5f + 0.5f) * 0.70f * modDepth).coerceIn(0.08f, 0.90f)
+                            val fb = (0.50f * modDepth.coerceAtMost(1.15f)).coerceIn(0f, 0.62f)
+                            var vL = rawL + fb * phPrevOutL
+                            var vR = rawR + fb * phPrevOutR
+                            for (st in 0 until 4) {
+                                val yL = -coeff * vL + phStageL[st]; phStageL[st] = vL + coeff * yL; vL = yL
+                                val yR = -coeff * vR + phStageR[st]; phStageR[st] = vR + coeff * yR; vR = yR
+                            }
+                            phPrevOutL = vL.coerceIn(-1.4f, 1.4f)
+                            phPrevOutR = vR.coerceIn(-1.4f, 1.4f)
+                            val sign = if (modFx == ModulationEffect.INVERT_PHASE_SHIFT) -1f else 1f
+                            val wetAmt = (0.78f * modDepth.coerceIn(0.25f, 1.20f))
+                            l = (rawL * 0.68f + sign * vL * wetAmt) * 0.72f
+                            r = (rawR * 0.68f + sign * vR * wetAmt) * 0.72f
+                        }
+                        ModulationEffect.ROBOT_1 -> {
+                            robotPhase1 += (2.0 * PI * 92.0) / sr
+                            if (robotPhase1 > 2.0 * PI) robotPhase1 -= 2.0 * PI
+                            val carrier = sin(robotPhase1).toFloat()
+                            val dryMix = (1f - modDepth * 0.68f).coerceAtLeast(0.05f)
+                            val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
+                            l = rawL * dryMix + (rawL * carrier) * wetMix
+                            r = rawR * dryMix + (rawR * carrier) * wetMix
+                        }
+                        ModulationEffect.ROBOT_2 -> {
+                            robotPhase1 += (2.0 * PI * 138.0) / sr
+                            robotPhase2 += (2.0 * PI * 276.0) / sr
+                            if (robotPhase1 > 2.0 * PI) robotPhase1 -= 2.0 * PI
+                            if (robotPhase2 > 2.0 * PI) robotPhase2 -= 2.0 * PI
+                            val carrier = 0.65f * sin(robotPhase1).toFloat() + 0.35f * cos(robotPhase2).toFloat()
+                            val dryMix = (1f - modDepth * 0.65f).coerceAtLeast(0.05f)
+                            val wetMix = (modDepth * 0.72f).coerceAtMost(0.95f)
+                            l = rawL * dryMix + (rawL * carrier) * wetMix
+                            r = rawR * dryMix + (rawR * carrier) * wetMix
+                        }
+                        ModulationEffect.OFF -> Unit
                     }
 
                     delayBufL[delayWritePos] = fbInL
                     delayBufR[delayWritePos] = fbInR
-
-                    if (useHaas) {
-                        val delayedR = readDelayLinear(delayBufR, haasDelaySamplesF)
-                        val delayedL = readDelayLinear(delayBufL, haasDelaySamplesF)
-                        l = l - delayedR * haasCrossAmt
-                        r = r * (1f - haasWet) + delayedR * haasWet - delayedL * (haasCrossAmt * 0.5f)
-                    }
-
                     delayWritePos = (delayWritePos + 1) % MAX_DELAY_SAMPLES
+                }
+
+                // 5B. Isolated Haas Differential Surround with ~280 Hz High-Pass Cross-Subtraction
+                if (useHaas) {
+                    haasBufL[haasWritePos] = l
+                    haasBufR[haasWritePos] = r
+                    val intD = haasDelaySamplesF.toInt()
+                    val frac = haasDelaySamplesF - intD
+                    val rp0 = (haasWritePos - intD + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+                    val rp1 = (rp0 - 1 + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+                    val delL = haasBufL[rp0] + (haasBufL[rp1] - haasBufL[rp0]) * frac
+                    val delR = haasBufR[rp0] + (haasBufR[rp1] - haasBufR[rp0]) * frac
+                    haasWritePos = (haasWritePos + 1) % MAX_DELAY_SAMPLES
+
+                    haasCrossLpL += haasHpCoeff * (delL - haasCrossLpL)
+                    haasCrossLpR += haasHpCoeff * (delR - haasCrossLpR)
+                    val hpDelL = delL - haasCrossLpL
+                    val hpDelR = delR - haasCrossLpR
+                    l -= hpDelR * haasCrossAmt
+                    r = r * (1f - haasWet) + delR * haasWet - hpDelL * (haasCrossAmt * 0.5f)
                 }
 
                 // 6A. Field Surround / X-Wide / BBE ViVA Mid-Side Stage (now coexists with 3-Band Imager!)
@@ -1188,17 +1240,19 @@ class PcmDspProcessor {
                     r = (lowM - lowS) + (midM - midS) + (hiM - hiS)
                 }
 
-                // 6C. Independent VHE+ Headphone Surround Early Reflections
+                // 6C. Independent VHE+ Headphone Surround Early Reflections (high-passed >250 Hz)
                 if (useVhe) {
                     val rpL = (vhePos - vheLenL + MAX_VHE_LEN) % MAX_VHE_LEN
                     val rpR = (vhePos - vheLenR + MAX_VHE_LEN) % MAX_VHE_LEN
                     val refL = vheDelayL[rpL]
                     val refR = vheDelayR[rpR]
-                    vheDelayL[vhePos] = l
-                    vheDelayR[vhePos] = r
+                    vheLpL += vheHpCoeff * (l - vheLpL)
+                    vheLpR += vheHpCoeff * (r - vheLpR)
+                    vheDelayL[vhePos] = l - vheLpL
+                    vheDelayR[vhePos] = r - vheLpR
                     vhePos = (vhePos + 1) % MAX_VHE_LEN
-                    l = l + refR * vheMix - refL * (vheMix * 0.35f)
-                    r = r + refL * vheMix - refR * (vheMix * 0.35f)
+                    l += refR * vheMix - refL * (vheMix * 0.35f)
+                    r += refL * vheMix - refR * (vheMix * 0.35f)
                 }
 
                 // 7. Cure Tech+ Auditory Protection Crossfeed
@@ -1212,6 +1266,14 @@ class PcmDspProcessor {
                 // 8. Sample-Rate-Scaled Schroeder Reverberation + 2 Series All-Pass Diffusers
                 if (smoothRevWet > 0.0005f) {
                     reverbBuffersDirty = true
+                    if (cL1 >= lenL1) cL1 = 0
+                    if (cL2 >= lenL2) cL2 = 0
+                    if (cR1 >= lenR1) cR1 = 0
+                    if (cR2 >= lenR2) cR2 = 0
+                    if (apIdxL1 >= lenAp1) apIdxL1 = 0
+                    if (apIdxL2 >= lenAp2) apIdxL2 = 0
+                    if (apIdxR1 >= lenAp1) apIdxR1 = 0
+                    if (apIdxR2 >= lenAp2) apIdxR2 = 0
                     val oL1 = combL1[cL1]; dampL1 = oL1 * (1f - revDamp) + dampL1 * revDamp
                     combL1[cL1] = l + dampL1 * revFeedback
                     cL1 = (cL1 + 1) % lenL1

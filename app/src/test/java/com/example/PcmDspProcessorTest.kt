@@ -1108,4 +1108,55 @@ class PcmDspProcessorTest {
         val jump = abs(afterToggle[0] - dcTone[dcTone.lastIndex])
         assertTrue("Convolver toggle should not reset DC blocker and jump (jump=$jump)", jump < 0.03f)
     }
+
+    @Test
+    fun isolatedHaasFlangerTransitionFlushAndReverbShrinkStayClean() {
+        val dsp = PcmDspProcessor()
+        val sr = 48_000
+        val frames = 4096
+
+        // 1. Concurrent Flanger + Haas EXTREME must stay isolated and clean
+        val flgHaas = generateStereoSine(500.0, sr, frames, ampL = 0.35f)
+        dsp.processStereoFloat(
+            flgHaas, frames, sr,
+            baseDryConfig().copy(
+                modulationEffect = ModulationEffect.FLANGE,
+                modulationDepth = 100,
+                modulationIntensity = EffectIntensity.EXTREME,
+                differentialSurroundEnabled = true,
+                differentialDelayMs = 11,
+                differentialIntensity = EffectIntensity.EXTREME
+            )
+        )
+        assertCleanOutput(flgHaas, "Flanger + Isolated Haas")
+
+        // 2. Disabling Haas & switching modulationEffect -> OFF -> PHASE_SHIFT flushes old delay tails
+        val offSilence = FloatArray(512 * 2)
+        dsp.processStereoFloat(
+            offSilence, 512, sr,
+            baseDryConfig().copy(modulationEffect = ModulationEffect.OFF, differentialSurroundEnabled = false)
+        )
+        val reenabledHaasSilence = FloatArray(1024 * 2)
+        dsp.processStereoFloat(
+            reenabledHaasSilence, 1024, sr,
+            baseDryConfig().copy(differentialSurroundEnabled = true, differentialDelayMs = 10)
+        )
+        assertCleanOutput(reenabledHaasSilence, "Re-enabled Haas after flush")
+        val staleAcStep = (1 until 1024).maxOf { f ->
+            abs(reenabledHaasSilence[f * 2 + 1] - reenabledHaasSilence[(f - 1) * 2 + 1])
+        }
+        assertTrue("Expected flushed Haas buffer (staleAcStep=$staleAcStep)", staleAcStep < 1e-4f)
+
+        // 3. Shrinking Reverb from LARGE_HALL to SMALL_ROOM wraps indices safely with no spikes
+        val hallCfg = baseDryConfig().copy(
+            reverbEnabled = true,
+            reverbSpace = ReverbSpace.LARGE_HALL,
+            reverbWetSignal = 65
+        )
+        val hallBuf = generateStereoSine(440.0, sr, frames, ampL = 0.25f)
+        dsp.processStereoFloat(hallBuf, frames, sr, hallCfg)
+        val smallBuf = generateStereoSine(440.0, sr, frames, ampL = 0.25f)
+        dsp.processStereoFloat(smallBuf, frames, sr, hallCfg.copy(reverbSpace = ReverbSpace.SMALL_ROOM))
+        assertCleanOutput(smallBuf, "Reverb LARGE_HALL -> SMALL_ROOM shrink")
+    }
 }

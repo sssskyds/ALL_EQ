@@ -232,12 +232,13 @@ For external media apps (Spotify, YouTube Music, Apple Music, Tidal, local playe
 - **Priority Ownership & Control Guarding**: Allocates effects at `AUDIO_EFFECT_PRIORITY = 1000`, guards `dp` Binder IPC writes against `dpHasControl`, and applies cooldown-bounded (`2500 ms`) re-attachment without recursion.
 - **API 28+ `DynamicsProcessing` (31-Band Fixed ISO Grid + L/R Pseudo-Stereo)**:
   - Uses 31 fixed bands (`FIXED_HW_FREQS_31` from `20 Hz` to `20 kHz`) with **true geometric upper cutoff frequencies** (`sqrt(f[i] * f[i+1])`).
-  - Applies independent per-channel Post-EQ (`setPostEqBandByChannelIndex(0/1)`) with zero-sum complementary L/R pseudo-stereo decorrelation (`250 Hz – 12.5 kHz`) whenever spatial widening is enabled, alongside 5-band MBC, per-channel gain/pan, and Limiter.
-- **Legacy HAL Chain (Fallback / Spatial / Reverb)**: `Equalizer`, `BassBoost`, `Virtualizer` (`hasControl()` + `forceVirtualizationMode` verification), `LoudnessEnhancer`, and `PresetReverb` (`hasControl()` verification).
+  - Applies independent per-channel Post-EQ (`setPostEqBandByChannelIndex(0/1)`) with zero-sum complementary L/R pseudo-stereo decorrelation (`250 Hz – 12.5 kHz`, softened to `±2.0 dB` when hardware `Virtualizer` is active and `±3.0 dB` as sole widener), alongside 5-band MBC, per-channel gain/pan, and Limiter.
+- **Legacy HAL Chain (Fallback / Spatial / Reverb)**: `Equalizer`, `BassBoost`, `Virtualizer` (`hasControl()` + `forceVirtualizationMode` verification evaluated before DP), `LoudnessEnhancer`, and `PresetReverb` (`hasControl()` verification).
+- **Stop / Idle Reset**: `ViperDspService.ACTION_STOP` invokes `engine.stopAndResetToIdle()` to clear `localPcmBusActive` and HAL telemetry flags cleanly so subsequent adjustments never stall.
 - **Zero-Delay Runtime Dispatch**: Runs on `ViperAudioFxThread` (`THREAD_PRIORITY_AUDIO`). First slider/toggle changes apply immediately (`0 ms`), with `16 ms` (`SLIDER_COALESCE_MS`) batching only during continuous drags—no OFF/ON cycling required.
 
 ### Headroom & Route Protection
-- `autoHeadroomProtection` computes positive boost peak across EQ, DDC, Bass, Clarity, and Enhancers and applies transparent attenuation (`10^(-excess * 0.35 / 20)`) before the saturation/limiter stages.
+- `autoHeadroomProtection` computes `avgPosBoostDb` across EQ, DDC, Bass, Clarity, and Enhancers; when `avgPosBoostDb > 6.0f`, it applies gentle attenuation `-((avgPosBoostDb - 6.0f) * 0.30f)` capped at `-1.8 dB` before the saturation/limiter stages.
 - `AudioDeviceCallback` auto-detects **Wired Headset**, **Bluetooth Audio**, **Device Speaker**, and **USB Audio DAC**, automatically switching to each route's stored `DspConfig` when `autoSwitchRoute = true`.
 
 ---
@@ -273,8 +274,8 @@ Implemented in 32-bit float (`PcmDspProcessor`) and mirrored to the HAL (`ViperA
 | **Clarity & Restoration** | **Spectrum Extension (VSE)** (Strength %), **ViPER Clarity** (`Natural`, `OZone+`, `XHiFi` + dB gain) |
 | **Bass & Headphone System** | **ViPER Bass** (`Natural Bass`, `Pure Bass+`, `Subwoofer`, target Hz, dB boost), **Dynamic System** (7 listening devices + Dynamic Bass %) |
 | **Analog & Classic Suites** | **Tube Simulator (6N1J)** (even-harmonic saturation), **AnalogX** (Class-A warmth: `Slight`, `Moderate`, `Extreme`), **Classic Enhancers** (`X-Bass`, `X-Wide`, `BBE`, `BBE ViVA`, `Crystalizer`, `AM3D`, `Bongiovi DPS`) |
-| **Spatial & Surround** | **Field Surround** (Stereo Width + Mid Image, coexists with 3-Band Imager + HAL DP Pseudo-Stereo), **Differential Surround** (`1–20 ms` Haas delay + subtle crossfeed), **Headphone Surround+ (VHE)** (independent early reflections), **3-Band Stereo Imager** (Low / Mid / High width) |
-| **Reverb & Modulation** | **Reverberation** (Freeverb-scale `Small Room..Plate Studio` + Room Size, Sound Field, Damping, Wet, Dry), **7 Modulation FX** (`Flange`/`Invert Flange` with resonant feedback, `Slow Chorus`, 4-stage feedback `Phase Shift`/`Invert Phase Shift`, `Robot 1`, `Robot 2` + Depth/Rate) |
+| **Spatial & Surround** | **Field Surround** (Stereo Width + Mid Image, coexists with 3-Band Imager + HAL DP Pseudo-Stereo), **Differential Surround** (`1–20 ms` isolated Haas delay + `>280 Hz` high-pass cross-subtraction), **Headphone Surround+ (VHE)** (independent `>250 Hz` high-passed early reflections), **3-Band Stereo Imager** (Low / Mid / High width) |
+| **Reverb & Modulation** | **Reverberation** (Freeverb-scale `Small Room..Plate Studio` with space-shrink wrap guard + Room Size, Sound Field, Damping, Wet, Dry), **7 Modulation FX** (`Flange`/`Invert Flange` with resonant feedback, `Slow Chorus`, 4-stage feedback `Phase Shift`/`Invert Phase Shift`, `Robot 1`, `Robot 2` + Depth/Rate & auto buffer flush on transitions) |
 | **Dynamics & Protection** | **Playback Gain Control / AGC** (`Slight..Extreme`, Max Gain X, Max Output dB, Target LUFS), **5-Band Multiband Compressor (MBC)** (`Sub 90 Hz`, `Low 280 Hz`, `Mid 1.2 kHz`, `Hi-Mid 4.5 kHz`, `Air 16 kHz`), **FET Compressor** (Threshold, Ratio, Knee, Attack, Release, Makeup), **Auditory System Protection (Cure Tech+)** (binaural crossfeed + HF fatigue roll-off) |
 | **Output & Master Gate** | **Speaker Optimization**, **Loudness Enhancer**, **Output Gain (dB)**, **L/R Channel Pan**, **Master Limiter** (C1 soft knee, Threshold dB & DC Blocker) |
 
@@ -286,7 +287,7 @@ Implemented in 32-bit float (`PcmDspProcessor`) and mirrored to the HAL (`ViperA
   - Per-route configs (`route_cfg_v2_HEADSET`, `BLUETOOTH`, `SPEAKER`, `USB_DAC`) with route-tailored defaults.
   - Custom Presets (`custom_presets_json`, including preset and per-module intensity modes), Custom DDCs (`custom_ddcs_json`), Custom Convolvers (`custom_convolvers_json`), and Per-App Profile Rules (`per_app_rules_json`).
 - **Storage Access Framework (`ActivityResultContracts.OpenDocument`)**: Zero-permission SAF pickers for local audio playback, `.vdc` ViPER-DDC import, and `.irs`/`.wav` Convolver impulse import.
-- **Per-App Auto-Profiles**: Matches active external audio sessions (`EXTRA_PACKAGE_NAME`) against user-configured rules (defaulting to Spotify, YouTube, Apple Music, Poweramp, VLC) and switches presets automatically.
+- **Per-App Auto-Profiles**: Matches active external audio sessions (`EXTRA_PACKAGE_NAME`) against user-configured rules (defaulting to Spotify, YouTube Music, and YouTube) and switches presets automatically.
 
 ---
 

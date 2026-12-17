@@ -522,13 +522,21 @@ class HybridAudioPlayer(context: Context? = null) {
         stopRequested = false
 
         appContext?.let { ctx ->
-            if (!requestAudioFocus(ctx)) return
+            if (!requestAudioFocus(ctx)) {
+                onStopped()
+                return
+            }
             registerNoisyReceiver(ctx)
         }
 
         val requestedRate = latestConfig.audioQuality.sampleRateHz
         val (track, isFloatTrack) = buildHiResAudioTrack(requestedRate)
-        if (track == null) return
+        if (track == null) {
+            unregisterNoisyReceiver()
+            abandonAudioFocus()
+            onStopped()
+            return
+        }
 
         val actualRate = track.sampleRate
         val bitrateText = formatBitrateDisplay(actualRate, isFloatTrack)

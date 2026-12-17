@@ -39,10 +39,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
-import kotlin.math.hypot
 import kotlin.math.ln
 import kotlin.math.log10
-import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
@@ -54,9 +52,8 @@ import kotlin.math.sqrt
  *    OEM audio services refuse control handoff on Session #0.
  * 2. True single-path processing: `setLocalPcmBusActive(true)` explicitly disables HAL effects on
  *    `audioFxExecutor` so HybridAudioPlayer's 32-bit float DSP never double-processes through Session #0.
- * 3. Thread-safe `Visualizer` lifecycle & multi-session `LinkedHashMap` tracking.
- * 4. Exact logarithmic FFT bin mapping using `samplingRate / 1000.0` (Hz).
- * 5. Eliminates compounded bass clipping by keeping `BassBoost` for API < 28 / no-DP fallback only.
+ * 3. Multi-session `LinkedHashMap` tracking with `audioFxExecutor`-confined access and guarded `dp` IPC.
+ * 4. Eliminates compounded bass clipping by keeping `BassBoost` for API < 28 / no-DP fallback only.
  */
 class ViperAudioEngine(private val appContext: Context) {
 
@@ -205,6 +202,9 @@ class ViperAudioEngine(private val appContext: Context) {
                 isAttached = true,
                 hasControl = true,
                 localPcmActive = true,
+                spatialHalActive = false,
+                dpPseudoStereoActive = false,
+                reverbHalActive = false,
                 attachedSessionId = sessionId,
                 sessionLabel = "32-bit Hi-Res PCM Bus #$sessionId",
                 activeEngineType = "Native 32-bit Float DSP ($bitrateLabel)",
@@ -214,6 +214,26 @@ class ViperAudioEngine(private val appContext: Context) {
             _diagnostics.value = _diagnostics.value.copy(localPcmActive = false)
             scheduleAttachToBestSession(forceReclaim = true)
         }
+    }
+
+    fun stopAndResetToIdle() {
+        localPcmBusActive = false
+        if (!audioFxExecutor.isShutdown) {
+            audioFxExecutor.execute { releaseEffectsOnFxThread() }
+        }
+        _diagnostics.value = _diagnostics.value.copy(
+            isAttached = false,
+            attachedSessionId = -1,
+            localPcmActive = false,
+            spatialHalActive = false,
+            dpPseudoStereoActive = false,
+            reverbHalActive = false,
+            hasControl = true,
+            activeExternalApp = null,
+            sessionLabel = "Stopped",
+            activeEngineType = "Idle (Stopped)",
+            statusMessage = "Engine stopped"
+        )
     }
 
     /**
@@ -314,12 +334,7 @@ class ViperAudioEngine(private val appContext: Context) {
             it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET || it.type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES
         }?.let { return OutputRoute.HEADSET to (it.productName?.toString().orEmpty().ifBlank { "Wired Headphones" }) }
 
-        val speakerName = if (Build.MODEL.contains("iqoo", ignoreCase = true) || Build.BRAND.contains("iqoo", ignoreCase = true)) {
-            "iQOO Dual Stereo Speakers"
-        } else {
-            "Internal Stereo Speaker"
-        }
-        return OutputRoute.SPEAKER to speakerName
+        return OutputRoute.SPEAKER to "Internal Stereo Speaker"
     }
 
     private fun registerListeners() {
@@ -528,12 +543,45 @@ class ViperAudioEngine(private val appContext: Context) {
             if (cfg.differentialSurroundEnabled) (cfg.differentialDelayMs * 5 * cfg.differentialIntensity.wetMultiplier).roundToInt().coerceAtMost(100) else 0
         ).coerceIn(0, 100)
 
-        // Zero-sum L/R complementary pseudo-stereo tilt (250 Hz .. 12.5 kHz) for external apps
+        // 1. Hardware Virtualizer (evaluated first so DP pseudo-stereo softens when Virtualizer is active)
+        var virtActiveOk = false
+        var virtStrengthOk = false
+        virtualizer?.let { virt ->
+            runCatching {
+                @Suppress("DEPRECATION")
+                virtStrengthOk = virt.strengthSupported
+                val enableVirt = active && anySpatialOn && combinedWidthPct > 1 && virt.hasControl()
+                val enableRc = virt.setEnabled(enableVirt)
+                if (enableVirt && enableRc == AudioEffect.SUCCESS) {
+                    val mode = when (_detectedRoute.value) {
+                        OutputRoute.HEADSET, OutputRoute.BLUETOOTH -> {
+                            @Suppress("DEPRECATION")
+                            Virtualizer.VIRTUALIZATION_MODE_BINAURAL
+                        }
+                        else -> {
+                            @Suppress("DEPRECATION")
+                            Virtualizer.VIRTUALIZATION_MODE_AUTO
+                        }
+                    }
+                    @Suppress("DEPRECATION")
+                    runCatching { virt.forceVirtualizationMode(mode) }
+                    val strengthRc = if (virtStrengthOk) {
+                        @Suppress("DEPRECATION")
+                        virt.setStrength((combinedWidthPct * 10).coerceIn(0, 1000).toShort())
+                    } else AudioEffect.SUCCESS
+                    virtActiveOk = (strengthRc == AudioEffect.SUCCESS)
+                }
+            }
+        }
+
+        // Zero-sum L/R complementary pseudo-stereo tilt (250 Hz .. 12.5 kHz) for external apps;
+        // soften to +/-2.0 dB when Hardware Virtualizer is active, +/-3.0 dB as sole widener.
         val pseudoStereoDb = if (anySpatialOn && combinedWidthPct > 5) {
-            ((combinedWidthPct / 100f) * 3.0f).coerceIn(0f, 3.8f)
+            val maxTiltDb = if (virtActiveOk && virtStrengthOk) 2.0f else 3.0f
+            ((combinedWidthPct / 100f) * maxTiltDb).coerceIn(0f, 3.8f)
         } else 0f
 
-        // 1. DynamicsProcessing (Live Per-Band 31B Post-EQ + Pseudo-Stereo + 5B MBC + Gain/Pan + Limiter)
+        // 2. DynamicsProcessing (Live Per-Band 31B Post-EQ + Pseudo-Stereo + 5B MBC + Gain/Pan + Limiter)
         var dpHasControl = false
         var dpPseudoActive = false
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
@@ -695,37 +743,6 @@ class ViperAudioEngine(private val appContext: Context) {
                     if (enableBass && bb.strengthSupported) {
                         bb.setStrength((combinedBass * 8.5f * scale).roundToInt().coerceIn(0, 900).toShort())
                     }
-                }
-            }
-        }
-
-        // 4. Hardware Virtualizer (with real hasControl(), forceVirtualizationMode, and return code verification)
-        var virtActiveOk = false
-        var virtStrengthOk = false
-        virtualizer?.let { virt ->
-            runCatching {
-                @Suppress("DEPRECATION")
-                virtStrengthOk = virt.strengthSupported
-                val enableVirt = active && anySpatialOn && combinedWidthPct > 1 && virt.hasControl()
-                val enableRc = virt.setEnabled(enableVirt)
-                if (enableVirt && enableRc == AudioEffect.SUCCESS) {
-                    val mode = when (_detectedRoute.value) {
-                        OutputRoute.HEADSET, OutputRoute.BLUETOOTH -> {
-                            @Suppress("DEPRECATION")
-                            Virtualizer.VIRTUALIZATION_MODE_BINAURAL
-                        }
-                        else -> {
-                            @Suppress("DEPRECATION")
-                            Virtualizer.VIRTUALIZATION_MODE_AUTO
-                        }
-                    }
-                    @Suppress("DEPRECATION")
-                    runCatching { virt.forceVirtualizationMode(mode) }
-                    val strengthRc = if (virtStrengthOk) {
-                        @Suppress("DEPRECATION")
-                        virt.setStrength((combinedWidthPct * 10).coerceIn(0, 1000).toShort())
-                    } else AudioEffect.SUCCESS
-                    virtActiveOk = (strengthRc == AudioEffect.SUCCESS)
                 }
             }
         }

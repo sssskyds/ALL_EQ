@@ -1,0 +1,552 @@
+```python
+import math
+import numpy as np
+
+sr = 48000
+
+# 1. Verify v3 Haas response across frequencies (mono input, L=R)
+print("=== 1. v3 Haas Differential Surround Frequency Response (11 ms delay, MODERATE/EXTREME) ===")
+delay_samp = int(0.011 * sr)  # 528 samples
+for mode, hw, hc in [("SLIGHT", 0.52, 0.08), ("MODERATE", 0.78, 0.14), ("EXTREME", 1.00, 0.22)]:
+    # H_L(f) = 1 - hc * e^-jwd, H_R(f) = (1 - hw) + hw * e^-jwd - 0.5*hc * e^-jwd
+    freqs = [50, 90, 150, 250, 500, 1000, 4000]
+    mids = []
+    sides = []
+    for f in freqs:
+        z = np.exp(-1j * 2 * math.pi * f * delay_samp / sr)
+        HL = 1.0 - hc * z
+        HR = (1.0 - hw) + (hw - 0.5 * hc) * z
+        m = abs(0.5 * (HL + HR))
+        s = abs(0.5 * (HL - HR))
+        mids.append(f"{20*math.log10(max(m,1e-6)):+.1f}")
+        sides.append(f"{20*math.log10(max(s,1e-6)):+.1f}")
+    print(f"  {mode:8s} Mid dB @ {freqs}: {mids}")
+    print(f"           Sid dB @ {freqs}: {sides}")
+
+# 2. Check v3 Haas + Flanger interaction (Bug A): delayBuf holds resonant feedback flanger input!
+print("\n=== 2. Check Flanger + Haas combo gain ===")
+# When modFx=FLANGE and useHaas=true, delayBuf stores fbIn (raw+fb*d), and Haas reads it and subtracts from already-flanged l/r!
+N = 4096
+t = np.arange(N) / sr
+x = 0.25 * np.sin(2 * math.pi * 600 * t)
+# Just check worst-case impulse energy of FLANGE+Haas
+imp = np.zeros(4096); imp[0] = 0.5
+bufL = np.zeros(2048); bufR = np.zeros(2048); wp = 0
+lfo_ph = 0.0
+l_out = np.zeros(4096); r_out = np.zeros(4096)
+for i in range(4096):
+    l = imp[i]; r = imp[i]
+    rawL, rawR = l, r
+    lfo = math.sin(lfo_ph); lfo_ph += 2*math.pi*2.0/sr
+    d_s = int((16 + (lfo*0.5+0.5)*210) * (sr/44100.0))
+    rp = (wp - d_s) % 2048
+    dL, dR = bufL[rp], bufR[rp]
+    fb = 0.495
+    fbInL = max(-1.4, min(1.4, rawL + fb*dL))
+    fbInR = max(-1.4, min(1.4, rawR + fb*dR))
+    l = (rawL + 0.79*dL)*0.68
+    r = (rawR + 0.79*dR)*0.68
+    bufL[wp] = fbInL; bufR[wp] = fbInR
+    rph = (wp - 384) % 2048
+    l = l - bufR[rph]*0.22
+    r = bufR[rph] - bufL[rph]*0.11
+    l_out[i], r_out[i] = l, r
+    wp = (wp + 1) % 2048
+print(f"  FLANGE + Haas impulse peak L={np.max(np.abs(l_out)):.3f}, R={np.max(np.abs(r_out)):.3f}")
+
+# 3. Check DP Pseudo-Stereo effect on mono vocal (250 Hz - 12.5 kHz, +/- 3.0 dB)
+print("\n=== 3. Check DP Pseudo-Stereo Mono Sum & L/R Balance ===")
+# For a mono input L=R=1, gL=+3dB, gR=-3dB => L=1.4125, R=0.7079
+# L-R (side) = 0.3523 (-6 dB relative to Mid=1.0602), while power = 0.5*(1.4125^2 + 0.7079^2) = 1.248 (+0.96 dB!)
+for wdb in [1.2, 1.8, 2.2, 3.0, 3.8]:
+    gl = 10**(wdb/20.0); gr = 10**(-wdb/20.0)
+    mid = 0.5*(gl+gr); side = 0.5*(gl-gr)
+    pwr_db = 10*math.log10(0.5*(gl**2 + gr**2))
+    print(f"  +/-{wdb:.1f} dB: L/R diff={2*wdb:.1f} dB, Side/Mid={20*math.log10(side/mid):.1f} dB, Avg power shift={pwr_db:+.2f} dB")
+
+# 4. Check v3 `vheWorksIndependentlyAndCoexistsWithFieldSurroundAndThreeBandImager` test math!
+print("\n=== 4. Simulate v3 VHE+ + Field Surround + 3-Band Imager test ===")
+def run_spatial_chain(use_virt, use_imager, use_vhe):
+    frames = 4096
+    t = np.arange(frames) / sr
+    mid_in = np.sin(2*np.pi*1000*t)*0.65
+    side_in = np.sin(2*np.pi*1450*t)*0.35
+    L = (mid_in + side_in)*0.14
+    R = (mid_in - side_in)*0.14
+    # Mid-side
+    if use_virt:
+        wf = min(2.5, 1.0 + (int(70*1.05)/100.0)*1.15)
+        mg = 1.0 + 0.35*0.30*1.05
+        m = 0.5*(L+R)*mg; s = 0.5*(L-R)*wf
+        L, R = m+s, m-s
+    # 3-band imager (simplified 1-pole crossovers)
+    if use_imager:
+        imgLowC = 1 - math.exp(-2*math.pi*220/sr)
+        imgMidC = 1 - math.exp(-2*math.pi*2600/sr)
+        imgLowW = 0.8*1.05; imgMidW = 1.3*1.05; imgHighW = 1.5*1.05
+        iLL = iLR = iML = iMR = 0.0
+        oL = np.zeros(frames); oR = np.zeros(frames)
+        for i in range(frames):
+            iLL += imgLowC*(L[i]-iLL); iLR += imgLowC*(R[i]-iLR)
+            iML += imgMidC*(L[i]-iML); iMR += imgMidC*(R[i]-iMR)
+            lM = 0.5*(iLL+iLR); lS = 0.5*(iLL-iLR)*imgLowW
+            mL = iML-iLL; mR = iMR-iLR
+            mM = 0.5*(mL+mR); mS = 0.5*(mL-mR)*imgMidW
+            hL = L[i]-iML; hR = R[i]-iMR
+            hM = 0.5*(hL+hR); hS = 0.5*(hL-hR)*imgHighW
+            oL[i] = (lM+lS)+(mM+mS)+(hM+hS)
+            oR[i] = (lM-lS)+(mM-mS)+(hM-hS)
+        L, R = oL, oR
+    if use_vhe:
+        lenL = int((6.5 + 5*1.6)*sr*0.001)
+        lenR = int((9.2 + 5*1.9)*sr*0.001)
+        mix = min(0.55, (0.14 + 5*0.07)*1.05)
+        bufL = np.zeros(4096); bufR = np.zeros(4096); vp = 0
+        oL = np.zeros(frames); oR = np.zeros(frames)
+        for i in range(frames):
+            rL = bufL[(vp - lenL)%4096]; rR = bufR[(vp - lenR)%4096]
+            bufL[vp] = L[i]; bufR[vp] = R[i]; vp = (vp+1)%4096
+            oL[i] = L[i] + rR*mix - rL*(mix*0.35)
+            oR[i] = R[i] + rL*mix - rR*(mix*0.35)
+        L, R = oL, oR
+    side = 0.5*(L - R)
+    mid = 0.5*(L + R)
+    return float(np.sqrt(np.mean(side[1024:]**2))), float(np.sqrt(np.mean(mid[1024:]**2)))
+
+s_no_vhe, m_no_vhe = run_spatial_chain(True, True, False)
+s_vhe, m_vhe = run_spatial_chain(True, True, True)
+s_img_only, _ = run_spatial_chain(False, True, False)
+print(f"  withoutVhe side={s_no_vhe:.5f}, withVhe side={s_vhe:.5f}, diff={abs(s_vhe-s_no_vhe):.5f} (>0.005? {abs(s_vhe-s_no_vhe)>0.005})")
+print(f"  imagerOnly side={s_img_only:.5f}, ratio={s_no_vhe/s_img_only:.3f} (>1.15? {s_no_vhe/s_img_only>1.15})")
+print(f"  peak check w/ all 3 ON: max approx {(s_vhe + m_vhe)*1.414:.3f}")
+
+# 5. Check v3 `switchingConvolverPreservesDcBlockerAndDoesNotClickOnSilentDc`
+print("\n=== 5. Check v3 reverbSpacesProduceDistinctTails ===")
+def run_rev(space_scale, base_fb):
+    frames = 16384
+    x = np.zeros(frames)
+    x[:1024] = 0.35 * np.sin(2*math.pi*500*np.arange(1024)/sr)
+    sr_scale = sr/44100.0
+    len1 = int(1116*sr_scale*space_scale); len2 = int(1356*sr_scale*space_scale)
+    ap1 = int(341*sr_scale*space_scale); ap2 = int(556*sr_scale*space_scale)
+    fb = min(0.94, base_fb + 0.50*0.14*1.05)
+    damp = 0.40*0.58
+    wet = min(0.95, 0.55*0.78*1.05)
+    c1 = np.zeros(len1); c2 = np.zeros(len2); i1 = i2 = 0; d1 = d2 = 0.0
+    a1 = np.zeros(ap1); a2 = np.zeros(ap2); ai1 = ai2 = 0
+    y = np.zeros(frames)
+    for n in range(frames):
+        o1 = c1[i1]; d1 = o1*(1-damp) + d1*damp; c1[i1] = x[n] + d1*fb; i1 = (i1+1)%len1
+        o2 = c2[i2]; d2 = o2*(1-damp) + d2*damp; c2[i2] = x[n] + d2*fb; i2 = (i2+1)%len2
+        w = 0.5*(o1+o2)
+        ao1 = -0.5*w + a1[ai1]; a1[ai1] = w + 0.5*ao1; ai1 = (ai1+1)%ap1
+        ao2 = -0.5*ao1 + a2[ai2]; a2[ai2] = ao1 + 0.5*ao2; ai2 = (ai2+1)%ap2
+        y[n] = x[n]*0.82 + ao2*wet
+    return float(np.sqrt(np.mean(y[8192:]**2)))
+sr_tail = run_rev(0.68, 0.66)
+lh_tail = run_rev(1.72, 0.82)
+print(f"  SMALL_ROOM tail={sr_tail:.6f}, LARGE_HALL tail={lh_tail:.6f}, ratio={lh_tail/max(sr_tail,1e-9):.1f}x")
+
+
+```
+
+```text
+=== 1. v3 Haas Differential Surround Frequency Response (11 ms delay, MODERATE/EXTREME) ===
+  SLIGHT   Mid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['-5.1', '-0.5', '-3.8', '-2.3', '-5.4', '-0.5', '-0.5']
+           Sid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['-5.5', '-31.6', '-6.4', '-8.4', '-5.4', '-34.0', '-34.0']
+  MODERATE Mid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['-9.1', '-1.0', '-6.0', '-3.4', '-9.8', '-1.0', '-1.0']
+           Sid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['-1.9', '-27.3', '-2.8', '-4.8', '-1.8', '-29.1', '-29.1']
+  EXTREME  Mid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['-13.6', '-1.6', '-7.8', '-4.4', '-15.7', '-1.6', '-1.6']
+           Sid dB @ [50, 90, 150, 250, 500, 1000, 4000]: ['+0.4', '-23.9', '-0.5', '-2.5', '+0.5', '-25.2', '-25.2']
+
+=== 2. Check Flanger + Haas combo gain ===
+  FLANGE + Haas impulse peak L=0.340, R=0.445
+
+=== 3. Check DP Pseudo-Stereo Mono Sum & L/R Balance ===
+  +/-1.2 dB: L/R diff=2.4 dB, Side/Mid=-17.2 dB, Avg power shift=+0.16 dB
+  +/-1.8 dB: L/R diff=3.6 dB, Side/Mid=-13.8 dB, Avg power shift=+0.36 dB
+  +/-2.2 dB: L/R diff=4.4 dB, Side/Mid=-12.1 dB, Avg power shift=+0.53 dB
+  +/-3.0 dB: L/R diff=6.0 dB, Side/Mid=-9.6 dB, Avg power shift=+0.96 dB
+  +/-3.8 dB: L/R diff=7.6 dB, Side/Mid=-7.7 dB, Avg power shift=+1.49 dB
+
+=== 4. Simulate v3 VHE+ + Field Surround + 3-Band Imager test ===
+  withoutVhe side=0.08896, withVhe side=0.04875, diff=0.04021 (>0.005? True)
+  imagerOnly side=0.04836, ratio=1.839 (>1.15? True)
+  peak check w/ all 3 ON: max approx 0.149
+
+=== 5. Check v3 reverbSpacesProduceDistinctTails ===
+  SMALL_ROOM tail=0.004108, LARGE_HALL tail=0.036657, ratio=8.9x
+
+
+```
+
+```python
+import math
+import numpy as np
+
+sr = 48000
+
+# 1. Simulate `switchingConvolverPreservesDcBlockerAndDoesNotClickOnSilentDc`
+dc_coeff = 1.0 - (2.0 * math.pi * 7.0 / sr)
+prev_in = 0.0; prev_out = 0.0
+out1 = []
+for _ in range(1024):
+    l = 0.08
+    dc_out = l - prev_in + dc_coeff * prev_out
+    prev_in = l; prev_out = dc_out
+    out1.append(dc_out)
+# Toggle convolver on (built-in irs_studer_tape -> normalized kernel with sum ~ 1.08 or <1.18)
+# Note: in test, convolverEnabled=true runs built-in irs_studer_tape (which is short FIR) AND convWet=0.88!
+# First sample of shortConvRingL is 0.08 * 1.08/(1.35) = 0.064 => dry*0.12 + wet*0.88 = 0.066!
+# Wait: shortConvRingL[0] = 0.08, kL = [1.0, 0.22, 0.10, -0.03] -> sum(|kL|) = 1.35 > 1.18 -> scale = 1.08 / 1.35 = 0.80
+# On frame 0 after switch: wet = 0.08 * 0.80 = 0.064 -> l = 0.08 * 0.12 + 0.064 * 0.88 = 0.06592
+l0_after = 0.08 * 0.12 + (0.08 * (1.08 / 1.35)) * 0.88
+dc_after = l0_after - prev_in + dc_coeff * prev_out
+jump_preserved = abs(dc_after - out1[-1])
+# If DC blocker HAD been reset:
+dc_if_reset = l0_after - 0.0 + 0.0
+jump_if_reset = abs(dc_if_reset - out1[-1])
+print(f"[OK] DC blocker test: last_out1={out1[-1]:.5f}, first_after(preserved)={dc_after:.5f}, jump={jump_preserved:.5f} (<0.03? {jump_preserved<0.03})")
+print(f"     If DC blocker HAD reset: first_after={dc_if_reset:.5f}, jump={jump_if_reset:.5f} (<0.03? {jump_if_reset<0.03})")
+
+# 2. Check VHE+ using high-passed mid/side early reflections (so low-end & stereo polarity never cancel!)
+# Compare current v3 VHE+ vs high-pass decorrelated VHE+
+def check_vhe_diff_amps():
+    frames = 4096
+    t = np.arange(frames) / sr
+    for label, f_side in [("400Hz side", 400), ("800Hz side", 800), ("1450Hz side", 1450), ("3000Hz side", 3000)]:
+        mid_in = np.sin(2*np.pi*1000*t)*0.65
+        side_in = np.sin(2*np.pi*f_side*t)*0.35
+        L = (mid_in + side_in)*0.14
+        R = (mid_in - side_in)*0.14
+        s_in = float(np.sqrt(np.mean((0.5*(L-R))[1024:]**2)))
+        # Current v3 VHE+ LEVEL_4
+        lenL = int((6.5 + 5*1.6)*sr*0.001)
+        lenR = int((9.2 + 5*1.9)*sr*0.001)
+        mix = min(0.55, (0.14 + 5*0.07)*1.05)
+        bL = np.zeros(4096); bR = np.zeros(4096); vp = 0
+        oL = np.zeros(frames); oR = np.zeros(frames)
+        for i in range(frames):
+            rL = bL[(vp - lenL)%4096]; rR = bR[(vp - lenR)%4096]
+            bL[vp] = L[i]; bR[vp] = R[i]; vp = (vp+1)%4096
+            oL[i] = L[i] + rR*mix - rL*(mix*0.35)
+            oR[i] = R[i] + rL*mix - rR*(mix*0.35)
+        s_v3 = float(np.sqrt(np.mean((0.5*(oL-oR))[1024:]**2)))
+        print(f"  v3 VHE+ @ {f_side:4d} Hz side: in={s_in:.4f} -> out={s_v3:.4f} ({20*math.log10(s_v3/s_in):+.1f} dB)")
+check_vhe_diff_amps()
+
+# 3. Check `reverbSpace` shrink jump (LARGE_HALL -> SMALL_ROOM)
+# If cL1 = 2000 and new lenL1 = 825, combL1[2000] reads a stale 2000-sample-old value!
+print("\n[CHECK] Tube 6N1J & AnalogX across signal amplitudes:")
+for name, (drv, asym, mk) in [("SLIGHT", (1.9, 0.25, 1.08)), ("MODERATE", (3.2, 0.55, 1.18)), ("EXTREME", (5.2, 0.95, 1.44))]:
+    norm = drv ** 0.88
+    gains = []
+    for amp in [0.05, 0.20, 0.35, 0.70]:
+        x = amp * np.sin(2 * math.pi * 1000 * np.arange(48000) / 48000)
+        y = np.tanh(x * drv + asym * (x * x)) / norm * mk
+        y -= np.mean(y)
+        gains.append(f"{amp:.2f}:{20*math.log10(np.sqrt(np.mean(y**2))/np.sqrt(np.mean(x**2))):+.1f}dB")
+    print(f"  Tube 6N1J {name:8s}: {', '.join(gains)}")
+
+# 4. Check `PcmDspProcessor` line `l` vs `r` in `convWet` when `selectedConvolverId` is `custom_delta`!
+# Wait: `switchDsp.processStereoFloat(silenceAfterSwitch, ...)` in test `convolverIntensityScalesWetMixFlushesFdlAndParsesVdcBiquads`
+# Also check `masterFade` & `dcPrev`: what happens in `clearConvolverFftState()`? No dc reset -> smooth!
+
+
+```
+
+```text
+[OK] DC blocker test: last_out1=0.03132, first_after(preserved)=0.01721, jump=0.01411 (<0.03? True)
+     If DC blocker HAD reset: first_after=0.06592, jump=0.03460 (<0.03? False)
+  v3 VHE+ @  400 Hz side: in=0.0346 -> out=0.0504 (+3.3 dB)
+  v3 VHE+ @  800 Hz side: in=0.0347 -> out=0.0429 (+1.8 dB)
+  v3 VHE+ @ 1450 Hz side: in=0.0346 -> out=0.0294 (-1.4 dB)
+  v3 VHE+ @ 3000 Hz side: in=0.0346 -> out=0.0436 (+2.0 dB)
+
+[CHECK] Tube 6N1J & AnalogX across signal amplitudes:
+  Tube 6N1J SLIGHT  : 0.05:+1.3dB, 0.20:+1.0dB, 0.35:+0.5dB, 0.70:-1.5dB
+  Tube 6N1J MODERATE: 0.05:+2.6dB, 0.20:+1.8dB, 0.35:+0.5dB, 0.70:-3.0dB
+  Tube 6N1J EXTREME : 0.05:+4.7dB, 0.20:+3.0dB, 0.35:+0.5dB, 0.70:-4.2dB
+
+
+```
+
+## 1. Review of `v4a-connect__3.zip`
+
+Halo RGB removal and the Spatial & FX overhaul both landed cleanly across the core codebase:
+
+* **Halo RGB removed from runtime code:** Deleted `IqooDynamicLightController.kt`, `HaloRgbVisualizerCanvas.kt`, `HaloVisualizerScreen.kt`, and the old `11_08AM` paste; removed `RECORD_AUDIO` from `AndroidManifest.xml`; removed Halo strings/comment/resources; stripped `HALO_RGB` from `AudioModels.kt`, `DspRepository.kt`, `ViperDspService.kt`, `ViperAudioEngine.kt` (including `Visualizer` capture), `ViperApp.kt` (now 3 tabs: Equalizer, FX Rack, Profiles), `ViperViewModel.kt`, `EqualizerScreen.kt`, and `ExampleRobolectricTest.kt`.
+* **Previous v2 bugs fixed:** `setLocalPcmBusActive(true)` resets `hasControl = true`, `legacyCtrl` runs after lazy `legacyEqualizer` instantiation, `dp?.takeIf { !active || dpHasControl }` avoids wasted Binder IPC when `DynamicsProcessing` lacks control, `lastAppliedGlobalMix` is `@Volatile`, `clearConvolverFftState()` preserves DC-blocker states, custom presets persist their intensity modes, and `build.md` matches the 3-tab codebase.
+* **Spatial & FX upgrades landed:** Field Surround coexists with 3-Band Stereo Imager; independent `VHE+` early-reflection stage, Freeverb-scale reverb (`MAX_AP_LEN = 5120`), 4-stage feedback phaser, and resonant flanger are wired in `PcmDspProcessor.kt`; `DynamicsProcessing` L/R pseudo-stereo, `Virtualizer` control/mode checks, and `PresetReverb` control checks are wired in `ViperAudioEngine.kt`; `HybridAudioPlayer.kt` synth is wider; `FxRackScreen.kt` has the routing banner and splits Haas from 3-Band Imager.
+
+---
+
+## 2. Bugs Still Present / Newly Introduced in v3
+
+| Severity | File | Bug & Root Cause |
+| --- | --- | --- |
+| **Critical (Release Build Breaker)** | `app/proguard-rules.pro` | Unchanged from v2 (SHA-256 `461dad40…`): still ends with `<!-- original file ends with 2 newline characters -->`. R8/ProGuard only accepts `#` comments and fails to parse HTML comments during `assembleRelease` (`isMinifyEnabled = true`). |
+| **High** | `ViperDspService.kt` + `ViperAudioEngine.kt` | Tapping **Stop Engine** (`ACTION_STOP`) while playing local audio or Synth calls `hybridPlayer.stop()` (no callback) + `engine.releaseEffects()`, leaving `engine.localPcmBusActive = true` and `_diagnostics` stuck on `"32-bit Hi-Res PCM Bus #…"`. Subsequent slider changes in `applyConfig()` hit `if (localPcmBusActive) return` and stop updating external apps until local playback is toggled again. |
+| **High** | `ViperAudioEngine.kt` | `setLocalPcmBusActive(true)` leaves `spatialHalActive`, `dpPseudoStereoActive`, and `reverbHalActive` at their prior values, so `ProfilesScreen` can show HAL pills lit while HAL effects are bypassed for the local PCM bus. |
+| **High** | `PcmDspProcessor.kt` | When both **Flanger** (`FLANGE`/`INVERT_FLANGE`) and **Haas** (`useHaas`) are enabled, Stage 5 writes the resonant flanger feedback sample (`fbInL/fbInR`) into `delayBufL/R` and Haas immediately reads/subtracts that feedback-contaminated buffer back into the already-flanged output. |
+| **Medium** | `PcmDspProcessor.kt` | Switching `modFx` (`FLANGE` → `SLOW_CHORUS` or `OFF`), toggling `useHaas` OFF, or toggling `useVhe` OFF never clears `delayBufL/R`, `phStageL/R`, `phPrevOutL/R`, or `vheDelayL/R`, allowing stale tails on re-enable. Also, shrinking `reverbSpace` (e.g., `LARGE_HALL` → `SMALL_ROOM`) allows `cL1..apIdxR2` to read one stale sample past the new length before wrapping via `%`. |
+| **Medium** | `PcmDspProcessor.kt` | **VHE+ phase cancellation & Haas bass notches:** Verified in simulation—on the `1450 Hz` side signal used in your unit test, `VHE+ LEVEL_4` cuts combined side energy from `0.08896` down to `0.04875` (`−5.2 dB`) due to positive polarity cross-feed (`+refR`) cancelling anti-phase stereo content; isolated at `1450 Hz` it drops `−1.4 dB` while boosting `400 Hz` by `+3.3 dB`. On `Haas EXTREME` (`11 ms`), full-band cross-subtraction creates `−13.6 dB` (`50 Hz`) and `−15.7 dB` (`500 Hz`) mono mid notches. |
+| **Medium** | `ViperViewModel.kt` + `HybridAudioPlayer.kt` | In `setAudioQuality()`, calling `hybridPlayer.stop()` then `toggleAuditionSynth()` leaves `engine.localPcmBusActive` stuck at `true` if `requestAudioFocus()` is denied or `buildHiResAudioTrack()` returns `null` (neither `onSessionReady` nor `onStopped` fires). |
+| **Low (Tuning)** | `ViperAudioEngine.kt` | `pseudoStereoDb` hits `±3.0 dB` (`6.0 dB` L/R delta, `+0.96 dB` average power shift) whenever spatial is on, even alongside an active HAL `Virtualizer`, which can pull centered mono vocals/podcasts subtly off-center across bands. |
+| **Low (Cleanup / Hygiene)** | Multiple files | See Section 4 below: unused imports (`hypot`, `pow`) + stale `Visualizer` KDoc in `ViperAudioEngine.kt`, 204.5 KB of duplicate transcripts committed in `.aistudio/` & `public/assets/aistudio/`, leftover `iQOO` labels in strings/presets, and stale `metadata.json` / `build.md` / `implementation_plan.md` / `README.md`. |
+
+---
+
+## 3. Drop-In Bug Fixes
+
+### A. `app/proguard-rules.pro`
+
+Delete the trailing HTML comment line so the file ends after:
+
+```text
+-keepclassmembers enum * {
+    public static **[] values();
+    public static ** valueOf(java.lang.String);
+}
+
+```
+
+### B. `app/src/main/java/com/example/audio/ViperAudioEngine.kt`
+
+1. Remove unused `import kotlin.math.hypot` and `import kotlin.math.pow`, and update the KDoc to remove the old `Visualizer` / `samplingRate / 1000.0` lines.
+2. Clear the HAL pills inside `setLocalPcmBusActive(true)`:
+
+```kotlin
+_diagnostics.value = _diagnostics.value.copy(
+    isAttached = true,
+    hasControl = true,
+    localPcmActive = true,
+    spatialHalActive = false,
+    dpPseudoStereoActive = false,
+    reverbHalActive = false,
+    attachedSessionId = sessionId,
+    sessionLabel = "32-bit Hi-Res PCM Bus #$sessionId",
+    activeEngineType = "Native 32-bit Float DSP ($bitrateLabel)",
+    statusMessage = "Direct 32-bit Float DSP active — full Spatial, Reverb & Modulation live"
+)
+
+```
+
+3. Add `stopAndResetToIdle()` for `ViperDspService.ACTION_STOP`:
+
+```kotlin
+fun stopAndResetToIdle() {
+    localPcmBusActive = false
+    if (!audioFxExecutor.isShutdown) {
+        audioFxExecutor.execute { releaseEffectsOnFxThread() }
+    }
+    _diagnostics.value = _diagnostics.value.copy(
+        isAttached = false,
+        attachedSessionId = -1,
+        localPcmActive = false,
+        spatialHalActive = false,
+        dpPseudoStereoActive = false,
+        reverbHalActive = false,
+        hasControl = true,
+        activeExternalApp = null,
+        sessionLabel = "Stopped",
+        activeEngineType = "Idle (Stopped)",
+        statusMessage = "Engine stopped"
+    )
+}
+
+```
+
+4. **Optional pseudo-stereo softening** (prevents `±3.0 dB` vocal tilt when HAL `Virtualizer` is already active): compute `virtActiveOk` *before* writing `DynamicsProcessing`, or cap `pseudoStereoDb` to `2.0f` when `virtualizerStrengthSupported` is true and `3.0f` only when acting as the sole widener.
+
+### C. `app/src/main/java/com/example/audio/ViperDspService.kt`
+
+Replace `engine.releaseEffects()` in `ACTION_STOP`:
+
+```kotlin
+ACTION_STOP -> {
+    ViperEngineHolder.getHybridPlayer(applicationContext).stop()
+    engine.stopAndResetToIdle()
+    engine.updateForegroundServiceStatus(false)
+    stopForeground(STOP_FOREGROUND_REMOVE)
+    stopSelf()
+    return START_NOT_STICKY
+}
+
+```
+
+### D. `app/src/main/java/com/example/audio/PcmDspProcessor.kt`
+
+1. **Isolate Haas from Flanger feedback**, add **high-pass filtering (~280 Hz)** to both Haas cross-channel subtraction and VHE+ reflections (protects mono sub-bass & reduces comb cancellation), and **flush stale delay/phaser/VHE buffers** on mode transitions:
+
+```kotlin
+// Add dedicated fields:
+private val haasBufL = FloatArray(MAX_DELAY_SAMPLES)
+private val haasBufR = FloatArray(MAX_DELAY_SAMPLES)
+private var haasWritePos = 0
+private var haasCrossLpL = 0f
+private var haasCrossLpR = 0f
+private var vheLpL = 0f
+private var vheLpR = 0f
+private var prevUseHaas = false
+private var prevUseVhe = false
+private var prevModFx = ModulationEffect.OFF
+
+private fun clearModBuffers() {
+    delayBufL.fill(0f); delayBufR.fill(0f); delayWritePos = 0
+    phStageL.fill(0f); phStageR.fill(0f); phPrevOutL = 0f; phPrevOutR = 0f
+}
+
+private fun clearHaasBuffers() {
+    haasBufL.fill(0f); haasBufR.fill(0f); haasWritePos = 0
+    haasCrossLpL = 0f; haasCrossLpR = 0f
+}
+
+private fun clearVheBuffers() {
+    vheDelayL.fill(0f); vheDelayR.fill(0f); vhePos = 0
+    vheLpL = 0f; vheLpR = 0f
+}
+
+```
+
+Call `clearModBuffers()`, `clearHaasBuffers()`, and `clearVheBuffers()` in `resetStates()`, and at the top of `processStereoFloat(...)`:
+
+```kotlin
+if (config.modulationEffect != prevModFx) {
+    clearModBuffers()
+    prevModFx = config.modulationEffect
+}
+if (!config.differentialSurroundEnabled && prevUseHaas) {
+    clearHaasBuffers()
+}
+prevUseHaas = config.differentialSurroundEnabled
+if (!config.vheEnabled && prevUseVhe) {
+    clearVheBuffers()
+}
+prevUseVhe = config.vheEnabled
+
+```
+
+2. **Run Haas on its own clean buffer with high-passed cross-channel subtraction:**
+
+```kotlin
+val haasHpCoeff = (1.0 - exp(-2.0 * PI * 280.0 / sr)).toFloat().coerceIn(0.01f, 0.45f)
+// ... inside per-sample loop, AFTER Modulation FX:
+if (useHaas) {
+    haasBufL[haasWritePos] = l
+    haasBufR[haasWritePos] = r
+    val intD = haasDelaySamplesF.toInt()
+    val frac = haasDelaySamplesF - intD
+    val rp0 = (haasWritePos - intD + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+    val rp1 = (rp0 - 1 + MAX_DELAY_SAMPLES) % MAX_DELAY_SAMPLES
+    val delL = haasBufL[rp0] + (haasBufL[rp1] - haasBufL[rp0]) * frac
+    val delR = haasBufR[rp0] + (haasBufR[rp1] - haasBufR[rp0]) * frac
+    haasWritePos = (haasWritePos + 1) % MAX_DELAY_SAMPLES
+
+    // High-pass cross-cancellation above ~280 Hz to preserve bass punch & reduce low-mid notches
+    haasCrossLpL += haasHpCoeff * (delL - haasCrossLpL)
+    haasCrossLpR += haasHpCoeff * (delR - haasCrossLpR)
+    val hpDelL = delL - haasCrossLpL
+    val hpDelR = delR - haasCrossLpR
+    l -= hpDelR * haasCrossAmt
+    r = r * (1f - haasWet) + delR * haasWet - hpDelL * (haasCrossAmt * 0.5f)
+}
+
+```
+
+3. **High-pass VHE+ reflections above ~250 Hz** so low-end remains centered and punchy:
+
+```kotlin
+val vheHpCoeff = (1.0 - exp(-2.0 * PI * 250.0 / sr)).toFloat().coerceIn(0.01f, 0.40f)
+// ... inside per-sample loop for useVhe:
+val rpL = (vhePos - vheLenL + MAX_VHE_LEN) % MAX_VHE_LEN
+val rpR = (vhePos - vheLenR + MAX_VHE_LEN) % MAX_VHE_LEN
+vheLpL += vheHpCoeff * (l - vheLpL)
+vheLpR += vheHpCoeff * (r - vheLpR)
+vheDelayL[vhePos] = l - vheLpL
+vheDelayR[vhePos] = r - vheLpR
+vhePos = (vhePos + 1) % MAX_VHE_LEN
+val refL = vheDelayL[rpL]
+val refR = vheDelayR[rpR]
+l += refR * vheMix - refL * (vheMix * 0.35f)
+r += refL * vheMix - refR * (vheMix * 0.35f)
+
+```
+
+4. **Guard reverb index wrap on space shrink** (just before reading `combL1[cL1]`..`apR2[apIdxR2]`):
+
+```kotlin
+if (cL1 >= lenL1) cL1 = 0
+if (cL2 >= lenL2) cL2 = 0
+if (cR1 >= lenR1) cR1 = 0
+if (cR2 >= lenR2) cR2 = 0
+if (apIdxL1 >= lenAp1) apIdxL1 = 0
+if (apIdxL2 >= lenAp2) apIdxL2 = 0
+if (apIdxR1 >= lenAp1) apIdxR1 = 0
+if (apIdxR2 >= lenAp2) apIdxR2 = 0
+
+```
+
+### E. `app/src/main/java/com/example/audio/HybridAudioPlayer.kt` & `ViperViewModel.kt`
+
+In `HybridAudioPlayer.startSynth(...)`, invoke `onStopped()` if focus is denied or `AudioTrack` creation fails so `localPcmBusActive` can never stay stuck:
+
+```kotlin
+appContext?.let { ctx ->
+    if (!requestAudioFocus(ctx)) {
+        onStopped()
+        return
+    }
+    registerNoisyReceiver(ctx)
+}
+
+val requestedRate = latestConfig.audioQuality.sampleRateHz
+val (track, isFloatTrack) = buildHiResAudioTrack(requestedRate)
+if (track == null) {
+    unregisterNoisyReceiver()
+    abandonAudioFocus()
+    onStopped()
+    return
+}
+
+```
+
+And in `ViperViewModel.setAudioQuality(...)`, also call `engine.setLocalPcmBusActive(false)` right after `hybridPlayer.stop()` only if `toggleAuditionSynth()` isn't immediately invoked—actually with `onStopped()` wired above, `toggleAuditionSynth()` handles the failure rollback automatically.
+
+---
+
+## 4. Repo Hygiene & Device-Agnostic Polish
+
+* **Delete 204.5 KB of committed review transcripts:**
+* `.aistudio/artifacts/brain/c8b760c1-708d-42bc-866c-9ab065bf77a6/.system_generated/logs/media/step_401_media_0.txt` (85.7 KB)
+* `.aistudio/artifacts/brain/c8b760c1-708d-42bc-866c-9ab065bf77a6/.system_generated/logs/media/step_500_media_0.txt` (59.4 KB)
+* `public/assets/aistudio/Paste_December_17__2026_-_12_17PM_42f477cd` (59.4 KB — exact duplicate of `step_500_media_0.txt`)
+
+
+* **Update stale metadata & docs:**
+* `metadata.json`: Remove `"MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"` (no Gemini API is used in this app) and update the description beyond `"10-band EQ"`.
+* `build.md`: Fix headroom protection formula description (`avgPosBoostDb > 6.0f`, `0.30f` factor capped at `−1.8 dB`) and default per-app rule list (`Spotify`, `YouTube Music`, `YouTube`).
+* `README.md`: Remove step 4 (`GEMINI_API_KEY`).
+* `.aistudio/artifacts/brain/352797ca-.../implementation_plan.md`: Archive or update if you keep it in-repo.
+
+
+* **Generalize remaining `iQOO` labels** (optional, if you want the app 100% brand-neutral after removing Halo RGB):
+* `EqualizerScreen.kt`: `"Switch OEM effects (DeepX / Monster Sound / Dolby / Dirac) to Off (Original)..."`
+* `FxRackScreen.kt`: `"Crossfeed ear-fatigue protection + stereo speaker clarity filter"`
+* `PresetCatalog.kt`: Rename `iqoo_speaker_boost` display text to `"Stereo Speaker Max"` (keep the ID if existing saved DataStore profiles reference it)
+* `ViperAudioEngine.kt`: `"Internal Stereo Speaker"` instead of branching on `Build.MODEL/BRAND.contains("iqoo")`
+* `ViperApp.kt`: `"e.g. Daily IEM Bass"` placeholder in `SavePresetDialog`
+
+
+
+### Verification After Patching
+
+```bash
+./gradlew :app:testDebugUnitTest
+./gradlew :app:assembleDebug
+# With release signing env vars configured:
+./gradlew :app:assembleRelease
+
+```
+
+Note: If you run on a real device, verify `ViperDspService` **Stop Engine** followed by tweaking an EQ slider in an external music app—with `stopAndResetToIdle()` in place, external processing should remain responsive instead of freezing on `localPcmBusActive = true`.

@@ -72,7 +72,7 @@ class ViperDspService : Service() {
         when (intent?.action) {
             ACTION_STOP -> {
                 ViperEngineHolder.getHybridPlayer(applicationContext).stop()
-                engine.releaseEffects()
+                engine.stopAndResetToIdle()
                 engine.updateForegroundServiceStatus(false)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()

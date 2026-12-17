@@ -416,7 +416,7 @@ private fun SavePresetDialog(
                     value = name,
                     onValueChange = { name = it },
                     label = { Text("Profile Name") },
-                    placeholder = { Text("e.g. iQOO 13 IEM Bass") },
+                    placeholder = { Text("e.g. Daily IEM Bass") },
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth().testTag("dialog_preset_name_input"),
                     colors = OutlinedTextFieldDefaults.colors(

@@ -37,7 +37,7 @@ object PresetCatalog {
         SoundPreset("piano_solo", "Grand Piano", "Natural resonant harmonics and delicate key attack", PresetCategory.STUDIO, listOf(1.5f, 1f, 0.5f, 1f, 1.5f, 2f, 2.5f, 3f, 2.5f, 2f), reverbEnabled = true, reverbSpace = ReverbSpace.SMALL_ROOM),
         SoundPreset("techno_warehouse", "Techno Warehouse", "Pounding 50-100Hz kick drum & crisp industrial hats", PresetCategory.BASS, listOf(6f, 6.5f, 4f, 0.5f, -1.5f, -0.5f, 1.5f, 3.5f, 4.5f, 4f), bassEnabled = true, bassMode = BassMode.PURE_BASS_PLUS, bassStrength = 80),
         SoundPreset("synthwave_retro", "Synthwave 80s", "Analog neon bassline, lush mids & shimmering leads", PresetCategory.GENRE, listOf(4.5f, 4f, 2f, 0.5f, 0.5f, 1.5f, 2.5f, 3.5f, 4.5f, 3.5f), virtualizerEnabled = true, stereoWidth = 65),
-        SoundPreset("iqoo_speaker_boost", "iQOO 13 Stereo Max", "Tuned specifically for iQOO 13 dual stereo speakers", PresetCategory.STUDIO, listOf(-1f, 2f, 3.5f, 1.5f, 0.5f, 1.5f, 2.5f, 3f, 2.5f, 2f), bassEnabled = true, bassMode = BassMode.NATURAL, bassStrength = 40, virtualizerEnabled = true, stereoWidth = 55, clarityBoost = 45, loudnessEnabled = true, outputGainDb = 2.5f)
+        SoundPreset("iqoo_speaker_boost", "Stereo Speaker Max", "Tuned specifically for dual stereo phone speakers", PresetCategory.STUDIO, listOf(-1f, 2f, 3.5f, 1.5f, 0.5f, 1.5f, 2.5f, 3f, 2.5f, 2f), bassEnabled = true, bassMode = BassMode.NATURAL, bassStrength = 40, virtualizerEnabled = true, stereoWidth = 55, clarityBoost = 45, loudnessEnabled = true, outputGainDb = 2.5f)
     )
 
     // 15 Built-In ViPER-DDC (Digital Device Correction) Headphone & IEM Profiles

@@ -157,7 +157,7 @@ fun EqualizerScreen(
                             color = ViperAmber
                         )
                         Text(
-                            text = "Switch iQOO DeepX / Monster Sound / Dolby to Off (Original) in System Sound settings for external players, or play local files / Audition Synth for direct 32-bit Float DSP.",
+                            text = "Switch OEM effects (DeepX / Monster Sound / Dolby / Dirac) to Off (Original) in System Sound settings for external players, or play local files / Audition Synth for direct 32-bit Float DSP.",
                             style = MaterialTheme.typography.bodySmall,
                             color = ViperInkPrimary
                         )

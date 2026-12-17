@@ -571,7 +571,7 @@ private fun DynamicsAndGateSection(uiState: ViperUiState, vm: ViperViewModel) {
     // 4. Auditory System Protection (Cure Tech+) & Speaker Optimization
     StudioModuleCard(
         title = "Cure Tech+ & Speaker Optimization",
-        subtitle = "Crossfeed ear-fatigue protection + iQOO 13 speaker clarity filter",
+        subtitle = "Crossfeed ear-fatigue protection + stereo speaker clarity filter",
         icon = Icons.Filled.Hearing,
         accentColor = ViperEmerald,
         enabled = cfg.cureTechEnabled || cfg.speakerOptimizationEnabled,
