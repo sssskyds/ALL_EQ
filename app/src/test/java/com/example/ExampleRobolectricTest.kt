@@ -33,7 +33,6 @@ class ExampleRobolectricTest {
 
         val startIntent = Intent(context, ViperDspService::class.java).apply {
             action = ViperDspService.ACTION_START
-            putExtra(ViperDspService.EXTRA_PRESET_NAME, "Studio Flat")
         }
         val controller = Robolectric.buildService(ViperDspService::class.java, startIntent)
             .create()

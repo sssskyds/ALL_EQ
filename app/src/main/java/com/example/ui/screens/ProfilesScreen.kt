@@ -1,11 +1,8 @@
 package com.example.ui.screens
 
-import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,7 +10,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,603 +17,411 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.DeleteOutline
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Headphones
-import androidx.compose.material.icons.filled.Memory
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SpatialTracking
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.audio.DspController
+import com.example.audio.DspState
+import com.example.data.ProfileBundle
 import com.example.model.ConvolverPreset
 import com.example.model.DdcProfile
-import com.example.model.EffectIntensity
-import com.example.model.EngineDiagnostics
+import com.example.model.DspConfig
 import com.example.model.PresetCategory
 import com.example.model.ReverbSpace
 import com.example.model.SoundPreset
-import com.example.ui.ViperUiState
+import com.example.ui.ViperViewModel
+import com.example.ui.components.Badge
+import com.example.ui.components.ChoiceChips
 import com.example.ui.components.IntensityModeRow
 import com.example.ui.components.LabeledStudioSlider
 import com.example.ui.components.MiniEqSparkline
-import com.example.ui.components.ModeChip
-import com.example.ui.components.TelemetryPill
-import com.example.ui.components.studioSwitchColors
+import com.example.ui.components.ModuleHeader
+import com.example.ui.components.NoticeBar
+import com.example.ui.components.QuietButton
+import com.example.ui.components.StudioButton
+import com.example.ui.components.StudioPanel
+import com.example.ui.components.studioFieldColors
 import com.example.ui.theme.ViperAmber
-import com.example.ui.theme.ViperCoral
 import com.example.ui.theme.ViperCyan
 import com.example.ui.theme.ViperEmerald
-import com.example.ui.theme.ViperEmeraldContainer
 import com.example.ui.theme.ViperHairline
 import com.example.ui.theme.ViperInkMuted
 import com.example.ui.theme.ViperInkPrimary
 import com.example.ui.theme.ViperInkSecondary
-import com.example.ui.theme.ViperOnEmerald
 import com.example.ui.theme.ViperPanel
 import com.example.ui.theme.ViperRack
-import com.example.ui.theme.ViperSlot
 import kotlin.math.roundToInt
 
-private enum class ProfileSubTab(val label: String) {
-    PRESETS("32+ Presets"),
-    DDC("ViPER-DDC"),
-    CONVOLVER("Convolver .irs")
+private enum class ProfileTab(val label: String) { PRESETS("Presets"), DDC("ViPER-DDC"), CONVOLVER("Convolver") }
+
+@Composable
+fun ProfilesScreen(state: DspState, viewModel: ViperViewModel, onSave: () -> Unit, modifier: Modifier = Modifier) {
+    var tab by rememberSaveable { mutableStateOf(ProfileTab.PRESETS) }
+    var category by rememberSaveable { mutableStateOf(PresetCategory.ALL) }
+    var query by rememberSaveable { mutableStateOf("") }
+    val controller = viewModel.controller
+
+    val presetFile = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { if (it != null) viewModel.openProfileFile(it) }
+    val correctionFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), viewModel::importCorrections)
+    val impulseFiles = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments(), viewModel::importImpulses)
+
+    LazyColumn(modifier = modifier.fillMaxSize(), contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        item(key = "tabs") {
+            ChoiceChips(ProfileTab.entries, tab, ProfileTab::label, ViperEmerald, tag = { "profiles_subtab_${it.name.lowercase()}" }) { tab = it }
+        }
+        when (tab) {
+            ProfileTab.PRESETS -> presets(state, viewModel, category, { category = it }, query, { query = it }, onSave) { presetFile.launch(arrayOf("*/*")) }
+            ProfileTab.DDC -> corrections(state, viewModel) { correctionFiles.launch(arrayOf("*/*")) }
+            ProfileTab.CONVOLVER -> impulses(state, controller) { impulseFiles.launch(arrayOf("audio/*", "application/octet-stream", "*/*")) }
+        }
+    }
 }
 
+private val anyFileHint = "Files are read on your phone and never leave it."
+
+// region Presets
+
 @OptIn(ExperimentalLayoutApi::class)
-@Composable
-fun ProfilesScreen(
-    uiState: ViperUiState,
-    onSelectCategory: (PresetCategory) -> Unit,
-    onSearchChange: (String) -> Unit,
-    onApplyPreset: (SoundPreset) -> Unit,
-    onSelectPresetIntensity: (EffectIntensity) -> Unit,
-    onDeleteCustomPreset: (String) -> Unit,
-    onOpenSavePreset: () -> Unit,
-    onSetDdcEnabled: (Boolean) -> Unit,
-    onSelectDdcIntensity: (EffectIntensity) -> Unit,
-    onSelectDdc: (String) -> Unit,
-    onDeleteCustomDdc: (String) -> Unit,
-    onImportVdc: (Uri) -> Unit,
-    onSetConvolverEnabled: (Boolean) -> Unit,
-    onSelectConvolverIntensity: (EffectIntensity) -> Unit,
-    onSetConvolverCrossChannel: (Int) -> Unit,
-    onSelectConvolver: (ConvolverPreset) -> Unit,
-    onDeleteCustomConvolver: (String) -> Unit,
-    onImportIrs: (Uri) -> Unit,
-    modifier: Modifier = Modifier
+private fun LazyListScope.presets(
+    state: DspState,
+    viewModel: ViperViewModel,
+    category: PresetCategory,
+    onCategory: (PresetCategory) -> Unit,
+    query: String,
+    onQuery: (String) -> Unit,
+    onSave: () -> Unit,
+    onImport: () -> Unit
 ) {
-    var subTab by remember { mutableStateOf(ProfileSubTab.PRESETS) }
-
-    val vdcPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onImportVdc(uri)
+    val controller = viewModel.controller
+    val all = state.stored.allPresets
+    val found = all.filter { p ->
+        val fits = category == PresetCategory.ALL || (if (category == PresetCategory.CUSTOM) p.isCustom else p.category == category)
+        fits && query.trim().let { q -> q.isEmpty() || p.name.contains(q, ignoreCase = true) || p.subtitle.contains(q, ignoreCase = true) }
     }
-    val irsPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-        if (uri != null) onImportIrs(uri)
-    }
-
-    val cfg = uiState.activeConfig
-    val filteredPresets = remember(uiState.allPresets, uiState.selectedCategory, uiState.searchQuery) {
-        uiState.allPresets.filter { preset ->
-            val matchesCategory = when (uiState.selectedCategory) {
-                PresetCategory.ALL -> true
-                PresetCategory.CUSTOM -> preset.isCustom
-                else -> preset.category == uiState.selectedCategory
+    item(key = "search") {
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedTextField(
+                value = query,
+                onValueChange = onQuery,
+                modifier = Modifier.fillMaxWidth().testTag("preset_search_input"),
+                placeholder = { Text("Search ${all.size} presets", color = ViperInkMuted) },
+                leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null, tint = ViperInkSecondary) },
+                trailingIcon = if (query.isEmpty()) null else {
+                    { IconButton(onClick = { onQuery("") }) { Icon(Icons.Filled.Close, contentDescription = "Clear", tint = ViperInkSecondary) } }
+                },
+                singleLine = true,
+                shape = RoundedCornerShape(14.dp),
+                colors = studioFieldColors()
+            )
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                StudioButton("Save this sound", Modifier.testTag("new_profile_button"), Icons.Filled.Add, onClick = onSave)
+                QuietButton("Import", Modifier.testTag("import_preset_button"), Icons.Filled.FileOpen, onClick = onImport)
             }
-            val q = uiState.searchQuery.trim()
-            val matchesQuery = q.isEmpty() ||
-                preset.name.contains(q, ignoreCase = true) ||
-                preset.subtitle.contains(q, ignoreCase = true)
-            matchesCategory && matchesQuery
+            ChoiceChips(PresetCategory.entries, category, PresetCategory::label, ViperEmerald, tag = { "category_${it.name.lowercase()}" }, onSelect = onCategory)
         }
     }
-
-    LazyColumn(
-        modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
-    ) {
-        // Sub-Tab Selector (Presets / ViPER-DDC / Convolver)
-        item {
-            LazyRow(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                items(ProfileSubTab.entries) { tab ->
-                    ModeChip(
-                        label = tab.label,
-                        selected = subTab == tab,
-                        accentColor = when (tab) {
-                            ProfileSubTab.PRESETS -> ViperEmerald
-                            ProfileSubTab.DDC -> ViperCyan
-                            ProfileSubTab.CONVOLVER -> ViperAmber
-                        },
-                        testTag = "profiles_subtab_${tab.name.lowercase()}",
-                        onClick = { subTab = tab }
-                    )
+    if (found.isEmpty()) item(key = "nothing") {
+        Text(
+            if (query.isBlank()) "You have no presets of your own yet. Change the sound and choose \"Save this sound\"." else "No preset matches \"${query.trim()}\".",
+            style = MaterialTheme.typography.bodyMedium, color = ViperInkSecondary, modifier = Modifier.padding(vertical = 12.dp)
+        )
+    }
+    items(found, key = { it.id }) { preset ->
+        val isActive = preset.id == state.config.activePresetId
+        PresetCard(
+            preset = preset,
+            isActive = isActive,
+            isChanged = isActive && state.isPresetChanged,
+            onApply = { controller.selectPreset(preset.id) },
+            actions = buildList {
+                add(CardAction("Compare with it") { controller.startComparison(preset.applyTo(state.config), preset.name) })
+                if (preset.isCustom) {
+                    add(CardAction("Share") { viewModel.sharePreset(preset.id) })
+                    add(CardAction("Replace with the current sound") { controller.updatePreset(preset.id) })
+                    add(CardAction("Delete", "delete_preset_${preset.id}") { controller.deletePreset(preset.id) })
                 }
             }
-        }
-
-        when (subTab) {
-            ProfileSubTab.PRESETS -> {
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(16.dp),
-                        color = ViperRack,
-                        border = BorderStroke(1.dp, ViperHairline)
-                    ) {
-                        Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                            IntensityModeRow(
-                                selected = cfg.presetIntensity,
-                                accentColor = ViperEmerald,
-                                label = "Preset & EQ Intensity",
-                                tagPrefix = "profiles_preset_intensity",
-                                onSelect = onSelectPresetIntensity
-                            )
-                        }
-                    }
-                }
-
-                item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        OutlinedTextField(
-                            value = uiState.searchQuery,
-                            onValueChange = onSearchChange,
-                            modifier = Modifier
-                                .weight(1f)
-                                .testTag("preset_search_input"),
-                            placeholder = {
-                                Text("Search ${uiState.allPresets.size} profiles...", style = MaterialTheme.typography.bodyMedium, color = ViperInkMuted)
-                            },
-                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search", tint = ViperInkSecondary) },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedBorderColor = ViperEmerald,
-                                unfocusedBorderColor = ViperHairline,
-                                focusedContainerColor = ViperRack,
-                                unfocusedContainerColor = ViperRack,
-                                cursorColor = ViperEmerald,
-                                focusedTextColor = ViperInkPrimary,
-                                unfocusedTextColor = ViperInkPrimary
-                            )
-                        )
-
-                        Button(
-                            onClick = onOpenSavePreset,
-                            modifier = Modifier
-                                .height(54.dp)
-                                .testTag("new_profile_button"),
-                            shape = RoundedCornerShape(14.dp),
-                            colors = ButtonDefaults.buttonColors(containerColor = ViperEmerald, contentColor = ViperOnEmerald),
-                            contentPadding = PaddingValues(horizontal = 14.dp)
-                        ) {
-                            Icon(Icons.Filled.Add, contentDescription = "Save profile", modifier = Modifier.size(20.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Save", style = MaterialTheme.typography.titleSmall)
-                        }
-                    }
-                }
-
-                item {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(PresetCategory.entries) { cat ->
-                            ModeChip(
-                                label = cat.label,
-                                selected = cat == uiState.selectedCategory,
-                                accentColor = ViperEmerald,
-                                testTag = "category_${cat.name.lowercase()}",
-                                onClick = { onSelectCategory(cat) }
-                            )
-                        }
-                    }
-                }
-
-                items(filteredPresets, key = { it.id }) { preset ->
-                    PresetProfileCard(
-                        preset = preset,
-                        isActive = preset.id == cfg.activePresetId,
-                        onApply = { onApplyPreset(preset) },
-                        onDelete = if (preset.isCustom) { { onDeleteCustomPreset(preset.id) } } else null
-                    )
-                }
-            }
-
-            ProfileSubTab.DDC -> {
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        color = ViperRack,
-                        border = BorderStroke(1.dp, if (cfg.ddcEnabled) ViperCyan.copy(alpha = 0.5f) else ViperHairline)
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Filled.Headphones, contentDescription = null, tint = ViperCyan)
-                                    Column {
-                                        Text("ViPER-DDC Headphone Correction", style = MaterialTheme.typography.titleMedium, color = ViperInkPrimary)
-                                        Text("Model-specific IEM & headphone calibration + .vdc files", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
-                                    }
-                                }
-                                Switch(
-                                    checked = cfg.ddcEnabled,
-                                    onCheckedChange = onSetDdcEnabled,
-                                    modifier = Modifier.testTag("switch_viper_ddc"),
-                                    colors = studioSwitchColors(ViperCyan)
-                                )
-                            }
-
-                            IntensityModeRow(
-                                selected = cfg.ddcIntensity,
-                                accentColor = ViperCyan,
-                                label = "DDC Correction Strength",
-                                tagPrefix = "ddc_intensity",
-                                onSelect = onSelectDdcIntensity
-                            )
-
-                            Button(
-                                onClick = { vdcPicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.fillMaxWidth().testTag("import_vdc_button"),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = ViperCyan, contentColor = ViperOnEmerald)
-                            ) {
-                                Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Import Custom .vdc File", style = MaterialTheme.typography.titleSmall)
-                            }
-                        }
-                    }
-                }
-
-                items(uiState.allDdcProfiles, key = { it.id }) { ddc ->
-                    DdcProfileCard(
-                        profile = ddc,
-                        isSelected = cfg.ddcEnabled && cfg.selectedDdcId == ddc.id,
-                        onSelect = { onSelectDdc(ddc.id) },
-                        onDelete = if (ddc.isCustom) { { onDeleteCustomDdc(ddc.id) } } else null
-                    )
-                }
-            }
-
-            ProfileSubTab.CONVOLVER -> {
-                item {
-                    Surface(
-                        modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(18.dp),
-                        color = ViperRack,
-                        border = BorderStroke(1.dp, if (cfg.convolverEnabled) ViperAmber.copy(alpha = 0.5f) else ViperHairline)
-                    ) {
-                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Row(modifier = Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(10.dp), verticalAlignment = Alignment.CenterVertically) {
-                                    Icon(Icons.Filled.SpatialTracking, contentDescription = null, tint = ViperAmber)
-                                    Column {
-                                        Text("Convolver (.irs / .wav)", style = MaterialTheme.typography.titleMedium, color = ViperInkPrimary)
-                                        Text("Stereo & quad-channel impulse convolution + Cross Channel", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
-                                    }
-                                }
-                                Switch(
-                                    checked = cfg.convolverEnabled,
-                                    onCheckedChange = onSetConvolverEnabled,
-                                    modifier = Modifier.testTag("switch_convolver"),
-                                    colors = studioSwitchColors(ViperAmber)
-                                )
-                            }
-
-                            IntensityModeRow(
-                                selected = cfg.convolverIntensity,
-                                accentColor = ViperAmber,
-                                label = "Convolver Wet Strength",
-                                tagPrefix = "convolver_intensity",
-                                onSelect = onSelectConvolverIntensity
-                            )
-
-                            LabeledStudioSlider(
-                                label = "Cross Channel Blend",
-                                valueText = "${cfg.convolverCrossChannelPct}%",
-                                value = cfg.convolverCrossChannelPct.toFloat(),
-                                valueRange = 0f..100f,
-                                accentColor = ViperAmber,
-                                testTag = "slider_convolver_cross",
-                                onValueChange = { onSetConvolverCrossChannel(it.roundToInt()) }
-                            )
-
-                            Button(
-                                onClick = { irsPicker.launch(arrayOf("audio/*", "application/octet-stream", "*/*")) },
-                                modifier = Modifier.fillMaxWidth().testTag("import_irs_button"),
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = ViperAmber, contentColor = ViperOnEmerald)
-                            ) {
-                                Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Load Custom .irs / .wav Impulse", style = MaterialTheme.typography.titleSmall)
-                            }
-                        }
-                    }
-                }
-
-                items(uiState.allConvolvers, key = { it.id }) { conv ->
-                    ConvolverCard(
-                        preset = conv,
-                        isSelected = cfg.convolverEnabled && cfg.selectedConvolverId == conv.id,
-                        onSelect = { onSelectConvolver(conv) },
-                        onDelete = if (conv.isCustom) { { onDeleteCustomConvolver(conv.id) } } else null
-                    )
-                }
-            }
-        }
-
-        // Non-Root Hardware Driver Diagnostics Panel
-        item {
-            Spacer(modifier = Modifier.height(4.dp))
-            DriverDiagnosticsCard(diagnostics = uiState.diagnostics)
-            Spacer(modifier = Modifier.height(8.dp))
-        }
+        )
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PresetProfileCard(
-    preset: SoundPreset,
-    isActive: Boolean,
-    onApply: () -> Unit,
-    onDelete: (() -> Unit)?
-) {
+private fun PresetCard(preset: SoundPreset, isActive: Boolean, isChanged: Boolean, onApply: () -> Unit, actions: List<CardAction>) {
     val accent = when (preset.category) {
         PresetCategory.BASS -> ViperAmber
         PresetCategory.VOCAL -> ViperCyan
         else -> ViperEmerald
     }
+    ProfileCard("profile_card_${preset.id}", preset.name, preset.subtitle, isActive, ViperEmerald, preset.bandGains, accent, onApply, actions, "preset_menu_${preset.id}") {
+        if (isChanged) Badge("CHANGED", ViperAmber)
+        Badge(preset.category.label.uppercase())
+        if (preset.bassEnabled && preset.bassStrength > 0) Badge("BASS ${preset.bassStrength}%", ViperAmber)
+        if (preset.virtualizerEnabled && preset.stereoWidth > 0) Badge("SURROUND ${preset.stereoWidth}%", ViperCyan)
+        if (preset.reverbEnabled && preset.reverbSpace != ReverbSpace.NONE) Badge(preset.reverbSpace.label.uppercase(), ViperCyan)
+    }
+}
 
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onApply)
-            .testTag("profile_card_${preset.id}"),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isActive) ViperPanel else ViperRack,
-        border = BorderStroke(if (isActive) 1.5.dp else 1.dp, if (isActive) ViperEmerald else ViperHairline)
-    ) {
-        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        if (isActive) {
-                            Icon(Icons.Filled.CheckCircle, contentDescription = "Active", tint = ViperEmerald, modifier = Modifier.size(16.dp))
-                        }
-                        Text(preset.name, style = MaterialTheme.typography.titleMedium, color = if (isActive) ViperEmerald else ViperInkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Text(preset.subtitle, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                }
+// endregion
+// region Headphone corrections
 
-                MiniEqSparkline(
-                    bandGains = preset.bandGains,
-                    isActive = isActive,
-                    accentColor = accent,
-                    modifier = Modifier.width(90.dp).height(44.dp)
-                )
-
-                if (onDelete != null) {
-                    IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_preset_${preset.id}")) {
-                        Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete profile", tint = ViperCoral)
-                    }
-                }
-            }
-
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                ProfileSpecBadge(preset.category.label.uppercase())
-                if (preset.bassEnabled && preset.bassStrength > 0) ProfileSpecBadge("BASS ${preset.bassStrength}%", ViperAmber)
-                if (preset.virtualizerEnabled && preset.stereoWidth > 0) ProfileSpecBadge("SURROUND ${preset.stereoWidth}%", ViperCyan)
-                if (preset.reverbEnabled && preset.reverbSpace != ReverbSpace.NONE) ProfileSpecBadge(preset.reverbSpace.label.uppercase(), ViperCyan)
-            }
+private fun LazyListScope.corrections(state: DspState, viewModel: ViperViewModel, onImport: () -> Unit) {
+    val controller = viewModel.controller
+    val c = state.config
+    item(key = "ddc") {
+        StudioPanel(accentColor = ViperCyan.takeIf { c.ddcEnabled }) {
+            ModuleHeader("ViPER-DDC Headphone Correction", "Evens out the sound of a headphone model", Icons.Filled.Headphones, ViperCyan, c.ddcEnabled, "switch_viper_ddc", { on ->
+                controller.edit { it.copy(ddcEnabled = on) }
+            })
+            IntensityModeRow(c.ddcIntensity, ViperCyan, tagPrefix = "ddc_intensity") { v -> controller.edit { it.copy(ddcIntensity = v) } }
+            StudioButton("Import corrections", Modifier.fillMaxWidth().testTag("import_vdc_button"), Icons.Filled.FileOpen, ViperCyan, onClick = onImport)
+            Text("AutoEq and Equalizer APO text files, .vdc files and frequency tables. $anyFileHint", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
         }
+    }
+    item(key = "ddc_note") {
+        NoticeBar(
+            text = "The built-in corrections were tuned by ear, not measured. Measured ones for thousands of headphones come from the AutoEq project: open autoeq.app, choose your model, then \"Equalizer APO parametric\", and import the file here.",
+            icon = Icons.Filled.Info,
+            accentColor = ViperCyan
+        )
+    }
+    items(state.stored.allDdcProfiles, key = { it.id }) { ddc ->
+        CorrectionCard(
+            ddc,
+            isActive = c.ddcEnabled && c.selectedDdcId == ddc.id,
+            onSelect = { controller.edit { it.copy(ddcEnabled = true, selectedDdcId = ddc.id) } },
+            actions = if (!ddc.isCustom) emptyList() else buildList {
+                if (ddc.filters.isNotEmpty()) add(CardAction("Edit as parametric EQ", "edit_ddc_${ddc.id}") { viewModel.editCorrection(ddc.id) })
+                add(CardAction("Delete", "delete_ddc_${ddc.id}") { controller.deleteDdc(ddc.id) })
+            }
+        )
     }
 }
 
 @Composable
-private fun DdcProfileCard(
-    profile: DdcProfile,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onDelete: (() -> Unit)? = null
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onSelect)
-            .testTag("ddc_card_${profile.id}"),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) ViperPanel else ViperRack,
-        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) ViperCyan else ViperHairline)
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (isSelected) Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = ViperCyan, modifier = Modifier.size(16.dp))
-                    Text(profile.modelName, style = MaterialTheme.typography.titleMedium, color = if (isSelected) ViperCyan else ViperInkPrimary)
-                }
-                Text("${profile.brand} • ${profile.description}", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
+private fun CorrectionCard(ddc: DdcProfile, isActive: Boolean, onSelect: () -> Unit, actions: List<CardAction>) {
+    val about = listOf(ddc.brand, ddc.description).filter { it.isNotBlank() }.joinToString(" • ")
+    ProfileCard("ddc_card_${ddc.id}", ddc.modelName, about, isActive, ViperCyan, ddc.correction10BandDb, ViperCyan, onSelect, actions, "ddc_menu_${ddc.id}") {
+        Badge(if (ddc.isCustom) "IMPORTED" else "TUNED BY EAR", if (ddc.isCustom) ViperCyan else ViperInkSecondary)
+    }
+}
+
+// endregion
+// region Impulse responses
+
+private fun LazyListScope.impulses(state: DspState, controller: DspController, onImport: () -> Unit) {
+    val c = state.config
+    fun edit(key: String? = null, change: (DspConfig) -> DspConfig) = controller.edit(key, change)
+    item(key = "convolver") {
+        StudioPanel(accentColor = ViperAmber.takeIf { c.convolverEnabled }) {
+            ModuleHeader("Convolver", "Plays the sound through an impulse response", Icons.Filled.SpatialTracking, ViperAmber, c.convolverEnabled, "switch_convolver", { on ->
+                edit { it.copy(convolverEnabled = on) }
+            }, badge = "SIMPLER IN OTHER APPS")
+            IntensityModeRow(c.convolverIntensity, ViperAmber, tagPrefix = "convolver_intensity", isFactor = false) { v -> edit { it.copy(convolverIntensity = v) } }
+            LabeledStudioSlider("Cross channel blend", "${c.convolverCrossChannelPct}%", c.convolverCrossChannelPct.toFloat(), 0f..100f, ViperAmber, "slider_convolver_cross") { v ->
+                edit("slider_convolver_cross") { it.copy(convolverCrossChannelPct = v.roundToInt()) }
             }
-            MiniEqSparkline(
-                bandGains = profile.correction10BandDb,
-                isActive = isSelected,
-                accentColor = ViperCyan,
-                modifier = Modifier.width(86.dp).height(42.dp)
-            )
-            if (onDelete != null) {
-                IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_ddc_${profile.id}")) {
-                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete custom DDC", tint = ViperCoral)
-                }
-            }
+            StudioButton("Import impulse responses", Modifier.fillMaxWidth().testTag("import_irs_button"), Icons.Filled.FileOpen, ViperAmber, onClick = onImport)
+            Text(".irs and .wav files with one, two or four channels. $anyFileHint", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
         }
+    }
+    item(key = "convolver_note") {
+        NoticeBar(
+            text = "The built-in ones are short filters made for this app, not recordings of the devices they are named after. In other apps you hear their tone only; the full convolver works in this app's player and in capture mode.",
+            icon = Icons.Filled.Info,
+            accentColor = ViperAmber
+        )
+    }
+    items(state.stored.allConvolvers, key = { it.id }) { preset ->
+        ImpulseCard(
+            preset,
+            isActive = c.convolverEnabled && c.selectedConvolverId == preset.id,
+            onSelect = { edit { it.copy(convolverEnabled = true, selectedConvolverId = preset.id) } },
+            actions = if (preset.isCustom) listOf(CardAction("Delete", "delete_convolver_${preset.id}") { controller.deleteConvolver(preset.id) }) else emptyList()
+        )
     }
 }
 
 @Composable
-private fun ConvolverCard(
-    preset: ConvolverPreset,
-    isSelected: Boolean,
-    onSelect: () -> Unit,
-    onDelete: (() -> Unit)? = null
-) {
-    Surface(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .clickable(onClick = onSelect)
-            .testTag("convolver_card_${preset.id}"),
-        shape = RoundedCornerShape(16.dp),
-        color = if (isSelected) ViperPanel else ViperRack,
-        border = BorderStroke(if (isSelected) 1.5.dp else 1.dp, if (isSelected) ViperAmber else ViperHairline)
-    ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    if (isSelected) Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = ViperAmber, modifier = Modifier.size(16.dp))
-                    Text(preset.name, style = MaterialTheme.typography.titleMedium, color = if (isSelected) ViperAmber else ViperInkPrimary)
-                }
-                Text(preset.subtitle, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
-                Spacer(modifier = Modifier.height(4.dp))
-                ProfileSpecBadge(
-                    text = if (preset.channels >= 4) "QUAD-CH 4.0 IRS" else "${preset.channels}-CH IRS",
-                    highlightColor = ViperAmber
-                )
-            }
-            MiniEqSparkline(
-                bandGains = preset.eqSignature10Band,
-                isActive = isSelected,
-                accentColor = ViperAmber,
-                modifier = Modifier.width(84.dp).height(42.dp)
-            )
-            if (onDelete != null) {
-                IconButton(onClick = onDelete, modifier = Modifier.testTag("delete_convolver_${preset.id}")) {
-                    Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete custom IRS", tint = ViperCoral)
-                }
-            }
-        }
+private fun ImpulseCard(preset: ConvolverPreset, isActive: Boolean, onSelect: () -> Unit, actions: List<CardAction>) {
+    ProfileCard("convolver_card_${preset.id}", preset.name, preset.subtitle, isActive, ViperAmber, preset.eqSignature10Band, ViperAmber, onSelect, actions, "convolver_menu_${preset.id}") {
+        Badge(when (preset.channels) { 1 -> "MONO"; 2 -> "STEREO"; else -> "TRUE STEREO" }, ViperAmber)
+        if (preset.isCustom) Badge("IMPORTED")
     }
 }
 
-@Composable
-private fun ProfileSpecBadge(text: String, highlightColor: Color = ViperInkSecondary) {
-    Box(
-        modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
-            .background(ViperSlot)
-            .padding(horizontal = 8.dp, vertical = 3.dp)
-    ) {
-        Text(text = text, style = MaterialTheme.typography.labelSmall, color = highlightColor)
-    }
-}
+// endregion
+// region Cards
+
+private class CardAction(val label: String, val tag: String = "", val run: () -> Unit)
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun DriverDiagnosticsCard(diagnostics: EngineDiagnostics) {
+private fun ProfileCard(
+    tag: String,
+    title: String,
+    subtitle: String,
+    isActive: Boolean,
+    activeColor: Color,
+    curve: List<Float>,
+    curveColor: Color,
+    onSelect: () -> Unit,
+    actions: List<CardAction>,
+    menuTag: String,
+    badges: @Composable () -> Unit
+) {
     Surface(
-        modifier = Modifier.fillMaxWidth().testTag("driver_diagnostics_card"),
-        shape = RoundedCornerShape(18.dp),
-        color = ViperRack,
-        border = BorderStroke(1.dp, ViperHairline)
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        color = if (isActive) ViperPanel else ViperRack,
+        border = BorderStroke(if (isActive) 1.5.dp else 1.dp, if (isActive) activeColor else ViperHairline)
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Box(
-                    modifier = Modifier.size(36.dp).clip(RoundedCornerShape(10.dp)).background(ViperEmeraldContainer),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Filled.Memory, contentDescription = null, tint = ViperEmerald, modifier = Modifier.size(20.dp))
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .selectable(selected = isActive, role = Role.RadioButton, onClick = onSelect)
+                    .testTag(tag)
+                    .padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = if (actions.isEmpty()) 14.dp else 0.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (isActive) Icon(Icons.Filled.CheckCircle, contentDescription = null, tint = activeColor, modifier = Modifier.size(16.dp))
+                        Text(title, style = MaterialTheme.typography.titleMedium, color = if (isActive) activeColor else ViperInkPrimary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                    Text(subtitle, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) { badges() }
                 }
-                Column {
-                    Text("Non-Root Driver Diagnostics", style = MaterialTheme.typography.titleMedium, color = ViperInkPrimary)
-                    Text(diagnostics.statusMessage, style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
-                }
+                MiniEqSparkline(curve, isActive, Modifier.width(80.dp).height(42.dp), curveColor)
             }
-
-            DiagnosticRow("DSP Engine", diagnostics.activeEngineType)
-            DiagnosticRow("Attached Bus", diagnostics.sessionLabel)
-            DiagnosticRow("Output Hardware", diagnostics.detectedDeviceName)
-            DiagnosticRow("Root Access", "Not Required (Native AudioFX + PCM)")
-
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                TelemetryPill("31B DP", diagnostics.dynamicsProcessingAvailable, ViperEmerald)
-                TelemetryPill("5B MBC", diagnostics.mbcAvailable, ViperAmber)
-                TelemetryPill("BASS HAL", diagnostics.bassBoostAvailable, ViperAmber)
-                TelemetryPill("SPATIAL HAL", diagnostics.spatialHalActive, ViperCyan)
-                TelemetryPill("DP STEREO", diagnostics.dpPseudoStereoActive, ViperEmerald)
-                TelemetryPill("REVERB HAL", diagnostics.reverbHalActive, ViperCyan)
-            }
+            if (actions.isNotEmpty()) CardMenu(title, actions, menuTag)
         }
     }
 }
 
 @Composable
-private fun DiagnosticRow(label: String, value: String) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(ViperSlot)
-            .padding(horizontal = 10.dp, vertical = 7.dp),
-        horizontalArrangement = Arrangement.SpaceBetween,
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = ViperInkMuted)
-        Text(value, style = MaterialTheme.typography.labelMedium, color = ViperInkPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+private fun CardMenu(title: String, actions: List<CardAction>, tag: String) {
+    var isOpen by remember { mutableStateOf(false) }
+    Box {
+        IconButton(onClick = { isOpen = true }, modifier = Modifier.testTag(tag)) {
+            Icon(Icons.Filled.MoreVert, contentDescription = "More for $title", tint = ViperInkSecondary)
+        }
+        DropdownMenu(expanded = isOpen, onDismissRequest = { isOpen = false }, containerColor = ViperPanel) {
+            actions.forEach { action ->
+                DropdownMenuItem(
+                    text = { Text(action.label, color = ViperInkPrimary) },
+                    onClick = {
+                        isOpen = false
+                        action.run()
+                    },
+                    modifier = Modifier.testTag(action.tag)
+                )
+            }
+        }
     }
 }
+
+// endregion
+// region Dialogs
+
+@Composable
+fun SavePresetDialog(state: DspState, controller: DspController, onDismiss: () -> Unit) {
+    val own = state.activePreset?.takeIf { it.isCustom }
+    var name by rememberSaveable { mutableStateOf("") }
+    var notes by rememberSaveable { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ViperRack,
+        title = { Text("Save this sound") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("The preset keeps everything: equalizer, effects, correction and impulse response.", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)
+                if (own != null && state.isPresetChanged) QuietButton("Save changes to \"${own.name}\"", Modifier.fillMaxWidth().testTag("dialog_update_preset")) {
+                    controller.updatePreset(own.id)
+                    onDismiss()
+                }
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it }, label = { Text("Name of the new preset") }, singleLine = true, colors = studioFieldColors(),
+                    modifier = Modifier.fillMaxWidth().testTag("dialog_preset_name_input")
+                )
+                OutlinedTextField(
+                    value = notes, onValueChange = { notes = it }, label = { Text("Notes (optional)") }, maxLines = 3, colors = studioFieldColors(),
+                    modifier = Modifier.fillMaxWidth().testTag("dialog_preset_notes_input")
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    controller.savePreset(name, notes)
+                    onDismiss()
+                },
+                enabled = name.isNotBlank(),
+                modifier = Modifier.testTag("dialog_confirm_save_preset")
+            ) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+/** A backup can replace everything, which should not happen by accident. */
+@Composable
+fun RestoreDialog(bundle: ProfileBundle, onRestore: (everything: Boolean) -> Unit, onDismiss: () -> Unit) {
+    fun count(n: Int, one: String, many: String) = if (n == 1) "1 $one" else "$n $many"
+    val content = listOf(
+        count(bundle.presets.size, "preset", "presets"), count(bundle.ddcs.size, "correction", "corrections"),
+        count(bundle.convolvers.size, "impulse response", "impulse responses"), count(bundle.rules.size, "app rule", "app rules")
+    ).joinToString()
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = ViperRack,
+        title = { Text("Restore the backup?") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("It contains $content, the sound of every output and the settings.", style = MaterialTheme.typography.bodyMedium, color = ViperInkPrimary)
+                QuietButton("Replace everything", Modifier.fillMaxWidth().testTag("restore_everything"), accentColor = ViperAmber) { onRestore(true) }
+                QuietButton("Only add the presets and rules", Modifier.fillMaxWidth().testTag("restore_add")) { onRestore(false) }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+// endregion

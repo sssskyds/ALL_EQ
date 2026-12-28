@@ -1,684 +1,229 @@
 package com.example.ui
 
 import android.app.Application
+import android.content.ClipData
+import android.content.Intent
 import android.net.Uri
+import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
-import androidx.lifecycle.viewModelScope
-import com.example.audio.HybridPlaybackState
-import com.example.audio.ViperDspService
+import com.example.audio.AudioGraph
+import com.example.audio.DspController
+import com.example.audio.HybridAudioPlayer
 import com.example.audio.ViperEngineHolder
-import com.example.data.DspRepository
+import com.example.audio.player.Track
+import com.example.data.BackupFile
 import com.example.data.FileImportHelper
-import com.example.model.AgcStrength
-import com.example.model.AnalogXLevel
-import com.example.model.BassMode
-import com.example.model.ClarityMode
-import com.example.model.ClassicEnhancersConfig
-import com.example.model.ConvolverPreset
-import com.example.model.CureTechLevel
-import com.example.model.DdcProfile
-import com.example.model.DspConfig
-import com.example.model.DynamicEqBandParams
-import com.example.model.DynamicSystemDevice
-import com.example.model.EffectIntensity
-import com.example.model.EngineDiagnostics
-import com.example.model.EqBands
+import com.example.data.ImportException
+import com.example.data.ImpulseStore
+import com.example.data.ProfileBundle
 import com.example.model.EqMode
-import com.example.model.FetCompressorConfig
-import com.example.model.HiResAudioQuality
-import com.example.model.MbcBandConfig
-import com.example.model.ModulationEffect
-import com.example.model.OutputRoute
-import com.example.model.PerAppProfileRule
-import com.example.model.PresetCatalog
-import com.example.model.PresetCategory
-import com.example.model.ReverbSpace
-import com.example.model.SoundPreset
-import com.example.model.VheQuality
+import com.example.model.ParametricFilter
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.util.UUID
-import kotlin.math.roundToInt
+import java.io.File
+import java.io.IOException
+import java.util.Calendar
+import java.util.Locale
 
-enum class ViperTab {
-    EQUALIZER,
-    FX_RACK,
-    PROFILES
-}
-
-data class ViperUiState(
-    val selectedTab: ViperTab = ViperTab.EQUALIZER,
-    val selectedRoute: OutputRoute = OutputRoute.HEADSET,
-    val routeConfigs: Map<OutputRoute, DspConfig> = OutputRoute.entries.associateWith { DspConfig() },
-    val customPresets: List<SoundPreset> = emptyList(),
-    val customDdcProfiles: List<DdcProfile> = emptyList(),
-    val customConvolvers: List<ConvolverPreset> = emptyList(),
-    val perAppRules: List<PerAppProfileRule> = PresetCatalog.defaultPerAppRules,
-    val diagnostics: EngineDiagnostics = EngineDiagnostics(),
-    val playbackState: HybridPlaybackState = HybridPlaybackState(),
-    val liveSpectrum32: List<Float> = List(32) { 0f },
-    val selectedCategory: PresetCategory = PresetCategory.ALL,
-    val searchQuery: String = "",
-    val showSavePresetDialog: Boolean = false,
-    val snackbarMessage: String? = null
-) {
-    val activeConfig: DspConfig
-        get() = routeConfigs[selectedRoute] ?: DspConfig()
-
-    val allPresets: List<SoundPreset>
-        get() = customPresets + PresetCatalog.builtInPresets
-
-    val allDdcProfiles: List<DdcProfile>
-        get() = customDdcProfiles + PresetCatalog.builtInDdcProfiles
-
-    val allConvolvers: List<ConvolverPreset>
-        get() = customConvolvers + PresetCatalog.builtInConvolvers
-
-    val activePresetName: String
-        get() = allPresets.firstOrNull { it.id == activeConfig.activePresetId }?.name ?: "Custom Curve"
-}
-
+/**
+ * Connects the screen with files. The sound itself is handled by [DspController], which goes on working after the
+ * screen is closed.
+ */
 class ViperViewModel(application: Application) : AndroidViewModel(application) {
+    private val app: Application = application
+    private val graph: AudioGraph = ViperEngineHolder.get(application)
+    val controller: DspController = graph.controller
+    val player: HybridAudioPlayer = graph.player
+    val diagnostics = graph.engine.diagnostics
 
-    private val appContext = application.applicationContext
-    private val repository = DspRepository(appContext)
-    private val engine = ViperEngineHolder.getEngine(appContext)
-    private val hybridPlayer = ViperEngineHolder.getHybridPlayer(appContext)
+    private val _busy = MutableStateFlow<String?>(null)
 
-    private val _uiState = MutableStateFlow(ViperUiState())
-    val uiState: StateFlow<ViperUiState> = _uiState.asStateFlow()
+    /** What is being worked on, for example "Importing". */
+    val busy: StateFlow<String?> = _busy.asStateFlow()
 
-    private var saveDebounceJob: Job? = null
+    private val _openedBackup = MutableStateFlow<ProfileBundle?>(null)
 
-    init {
-        engine.onExternalAppOpened = { pkg ->
-            viewModelScope.launch(Dispatchers.Main.immediate) {
-                val rule = _uiState.value.perAppRules.firstOrNull { it.packageName.equals(pkg, ignoreCase = true) }
-                val preset = rule?.let { r -> _uiState.value.allPresets.firstOrNull { it.id == r.presetId } }
-                if (preset != null) {
-                    applyPreset(preset, silent = true, persist = false)
-                    emitMessage("Per-App rule active: ${preset.name} for ${rule.appLabel}")
+    /** A backup that was opened. It waits for the decision what to do with it. */
+    val openedBackup: StateFlow<ProfileBundle?> = _openedBackup.asStateFlow()
+
+    private val _screens = Channel<Intent>(Channel.BUFFERED)
+
+    /** Other apps to open. */
+    val screens: Flow<Intent> = _screens.receiveAsFlow()
+
+    private val oneAtATime = Mutex()
+
+    /** Finishes even if the screen is closed meanwhile. */
+    private fun work(what: String, block: suspend () -> Unit) {
+        graph.scope.launch {
+            oneAtATime.withLock {
+                _busy.value = what
+                try {
+                    controller.awaitLoaded()
+                    problemOf(block)?.let(controller::message)
+                } finally {
+                    _busy.value = null
                 }
             }
         }
+    }
 
-        viewModelScope.launch {
-            val stored = repository.storedState.first()
-            engine.refreshOutputRoute()
-            val detected = engine.detectedRoute.value
-            val initialCfg = stored.routeConfigs[detected] ?: DspConfig()
+    /** What went wrong, in words for the user, or null. */
+    private suspend fun problemOf(block: suspend () -> Unit): String? = try {
+        block()
+        null
+    } catch (e: ImportException) {
+        e.message ?: "The file cannot be used."
+    } catch (e: IOException) {
+        "The file cannot be read or written: ${e.message ?: "unknown reason"}"
+    } catch (_: SecurityException) {
+        "Android does not allow access to this file. Choose it again."
+    }
 
-            _uiState.update {
-                it.copy(
-                    selectedRoute = detected,
-                    routeConfigs = stored.routeConfigs,
-                    customPresets = stored.customPresets,
-                    customDdcProfiles = stored.customDdcProfiles,
-                    customConvolvers = stored.customConvolvers,
-                    perAppRules = stored.perAppRules
-                )
-            }
-
-            val ddc = _uiState.value.allDdcProfiles.firstOrNull { it.id == initialCfg.selectedDdcId }
-            val conv = _uiState.value.allConvolvers.firstOrNull { it.id == initialCfg.selectedConvolverId }
-            hybridPlayer.updateConfig(
-                config = initialCfg,
-                ddcCurve10 = ddc?.correction10BandDb,
-                isSpeakerRoute = detected == OutputRoute.SPEAKER
-            )
-            loadConvolverKernelIfCustom(conv)
-            engine.initialize(initialCfg, ddc, conv)
-        }
-
-        viewModelScope.launch {
-            engine.diagnostics.collect { diag -> _uiState.update { it.copy(diagnostics = diag) } }
-        }
-
-        viewModelScope.launch {
-            engine.detectedRoute.collect { route ->
-                val state = _uiState.value
-                if (state.activeConfig.autoSwitchRoute && state.selectedRoute != route) {
-                    val target = state.routeConfigs[route] ?: DspConfig()
-                    _uiState.update { it.copy(selectedRoute = route) }
-                    pushConfigToEngines(target)
+    /** [import] returns what to tell the user. The last file is put to use. */
+    private fun importEach(uris: List<Uri>, import: suspend (Uri, use: Boolean) -> String) {
+        if (uris.isEmpty()) return
+        work("Importing") {
+            var done = 0
+            var text = ""
+            for (uri in uris) {
+                val problem = problemOf {
+                    text = import(uri, uri == uris.last())
+                    done++
                 }
+                if (problem != null) text = if (uris.size == 1) problem else "${FileImportHelper.queryDisplayName(app, uri)}: $problem"
+            }
+            controller.message(if (uris.size == 1) text else "Imported $done of ${uris.size} files" + if (done < uris.size) ". $text" else "")
+        }
+    }
+
+    private suspend fun <T> onDisk(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+
+    // region Listening
+
+    fun playFiles(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        work("Opening") {
+            val tracks = onDisk {
+                FileImportHelper.keepAccess(app, uris)
+                uris.map { Track(it.toString(), FileImportHelper.title(app, it)) }
+            }
+            player.playFiles(tracks)
+        }
+    }
+
+    fun playDemo() = player.playDemo(controller.state.value.settings.synthQuality.sampleRateHz)
+
+    // endregion
+
+    // region Import
+
+    /** Headphone corrections: AutoEq, Equalizer APO, `.vdc` and tables. */
+    fun importCorrections(uris: List<Uri>) = importEach(uris) { uri, use ->
+        val (title, eq) = onDisk { FileImportHelper.title(app, uri) to FileImportHelper.readEq(app, uri) }
+        controller.addDdc(eq.toDdcProfile("custom_ddc_" + ImpulseStore.newId(), title), use)
+        (listOf("Imported \"$title\": ${eq.describe()}") + eq.notes).joinToString(". ")
+    }
+
+    /** Filters for the parametric equalizer, where they can be changed one by one. */
+    fun importFilters(uri: Uri) = work("Importing") {
+        val eq = onDisk { FileImportHelper.readEq(app, uri) }
+        if (eq.filters.isEmpty()) throw ImportException("This file contains a curve, not filters. Import it under Profiles as a headphone correction.")
+        useFilters(eq.filters, eq.preampDb)
+        controller.message((listOf("Imported ${eq.describe()}") + eq.notes).joinToString(". "))
+    }
+
+    /** Copies a correction into the parametric equalizer, to go on from there. */
+    fun editCorrection(id: String) {
+        val ddc = controller.state.value.stored.customDdcProfiles.firstOrNull { it.id == id } ?: return
+        useFilters(ddc.filters, ddc.preampDb)
+        controller.edit { if (it.selectedDdcId == id) it.copy(ddcEnabled = false) else it }
+        controller.message("The filters of \"${ddc.modelName}\" are in the parametric equalizer now")
+    }
+
+    private fun useFilters(filters: List<ParametricFilter>, preampDb: Float) = controller.edit {
+        it.copy(eqMode = EqMode.PARAMETRIC, parametricFilters = filters.take(ParametricFilter.MAX_FILTERS), parametricPreampDb = preampDb)
+    }
+
+    fun importImpulses(uris: List<Uri>) = importEach(uris) { uri, use ->
+        val (preset, data) = onDisk { graph.impulses.add(FileImportHelper.readImpulse(app, uri), FileImportHelper.title(app, uri)) }
+        withContext(Dispatchers.Default) { player.processor.loadImpulse(data) }
+        controller.addConvolver(preset, use)
+        "Imported \"${preset.name}\": ${preset.subtitle}"
+    }
+
+    fun openProfileFile(uri: Uri) = work("Opening") {
+        val bundle = onDisk {
+            val input = app.contentResolver.openInputStream(uri) ?: throw ImportException("The file cannot be opened.")
+            input.use {
+                BackupFile.read(it, File(app.cacheDir, "import")) { preset, bytes -> graph.impulses.add(bytes, preset.name, preset.id).first }
             }
         }
+        if (bundle.isBackup) _openedBackup.value = bundle else controller.addBundle(bundle)
+    }
 
-        viewModelScope.launch {
-            hybridPlayer.playbackState.collect { pb ->
-                _uiState.update { it.copy(playbackState = pb) }
-            }
+    fun restoreBackup(everything: Boolean) {
+        val bundle = _openedBackup.value ?: return
+        _openedBackup.value = null
+        if (everything) controller.restore(bundle) else controller.addBundle(bundle)
+    }
+
+    fun dismissBackup() {
+        _openedBackup.value = null
+    }
+
+    // endregion
+
+    // region Export
+
+    fun backupName(): String {
+        val today = Calendar.getInstance()
+        return String.format(Locale.US, "ViperFX backup %1\$tY-%1\$tm-%1\$td%2\$s", today, BackupFile.EXTENSION)
+    }
+
+    fun saveBackup(uri: Uri) = work("Saving") {
+        onDisk {
+            val out = app.contentResolver.openOutputStream(uri, "wt") ?: throw ImportException("The file cannot be written.")
+            out.use { BackupFile.write(it, controller.backup(), graph.impulses::file) }
         }
+        controller.message("Backup saved")
+    }
 
-        viewModelScope.launch {
-            hybridPlayer.analysis.collect { frame ->
-                val next = if (_uiState.value.playbackState.isPlaying) frame.spectrum32 else List(32) { 0f }
-                _uiState.update { it.copy(liveSpectrum32 = next) }
-            }
+    /** Writes one of the user's presets to a file and asks where to send it. */
+    fun sharePreset(id: String) = work("Preparing") {
+        val bundle = controller.bundleOf(id) ?: return@work
+        val name = bundle.presets.single().name
+        val file = onDisk {
+            val folder = File(app.cacheDir, SHARED_FOLDER)
+            folder.deleteRecursively()
+            folder.mkdirs()
+            File(folder, fileName(name) + BackupFile.EXTENSION).also { f -> f.outputStream().use { BackupFile.write(it, bundle, graph.impulses::file) } }
         }
+        val uri = FileProvider.getUriForFile(app, "${app.packageName}.files", file)
+        val send = Intent(Intent.ACTION_SEND)
+            .setType("application/octet-stream")
+            .putExtra(Intent.EXTRA_STREAM, uri)
+            .putExtra(Intent.EXTRA_SUBJECT, name)
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        send.clipData = ClipData.newRawUri(name, uri)
+        _screens.send(Intent.createChooser(send, "Share \"$name\""))
     }
 
-    fun selectTab(tab: ViperTab) = _uiState.update { it.copy(selectedTab = tab) }
+    // endregion
 
-    fun selectOutputRoute(route: OutputRoute) {
-        val target = _uiState.value.routeConfigs[route] ?: DspConfig()
-        _uiState.update { it.copy(selectedRoute = route) }
-        pushConfigToEngines(target)
-    }
+    companion object {
+        private const val SHARED_FOLDER = "shared"
 
-    fun toggleMasterPower() = mutateActiveConfig { it.copy(masterEnabled = !it.masterEnabled) }
-
-    fun selectEqMode(newMode: EqMode) {
-        mutateActiveConfig { cfg ->
-            if (cfg.eqMode == newMode) return@mutateActiveConfig cfg
-            val resampled = EqBands.resampleCurve(
-                sourceFreqs = cfg.eqMode.frequenciesHz,
-                sourceGains = cfg.bandGains,
-                targetFreqs = newMode.frequenciesHz
-            )
-            cfg.copy(eqMode = newMode, bandGains = resampled)
-        }
-        emitMessage("Switched equalizer to ${newMode.label}")
-    }
-
-    fun updateBandGain(bandIndex: Int, gainDb: Float) {
-        mutateActiveConfig { cfg ->
-            if (bandIndex !in cfg.bandGains.indices) return@mutateActiveConfig cfg
-            val snapped = ((gainDb * 2f).roundToInt() / 2f).coerceIn(EqBands.MIN_DB, EqBands.MAX_DB)
-            val updated = cfg.bandGains.toMutableList().apply { this[bandIndex] = snapped }
-            cfg.copy(bandGains = updated, activePresetId = "custom_unsaved")
-        }
-    }
-
-    fun updateDynamicEqBand(bandIndex: Int, params: DynamicEqBandParams) {
-        mutateActiveConfig { cfg ->
-            if (bandIndex !in cfg.dynamicEqBands.indices) return@mutateActiveConfig cfg
-            val updated = cfg.dynamicEqBands.toMutableList().apply { this[bandIndex] = params }
-            cfg.copy(dynamicEqBands = updated)
-        }
-    }
-
-    fun flattenEqualizer() {
-        mutateActiveConfig { cfg ->
-            cfg.copy(bandGains = List(cfg.eqMode.bandCount) { 0f }, activePresetId = "flat_reference")
-        }
-        emitMessage("Equalizer reset to flat 0.0 dB")
-    }
-
-    fun applyPreset(preset: SoundPreset, silent: Boolean = false, persist: Boolean = true) {
-        mutateActiveConfig(persist = persist) { cfg ->
-            val targetMode = if (preset.isCustom && preset.bandGains.size == preset.eqMode.bandCount) {
-                preset.eqMode
-            } else {
-                cfg.eqMode
-            }
-            val targetBands = if (preset.bandGains.size == targetMode.bandCount) {
-                preset.bandGains
-            } else {
-                EqBands.resampleCurve(
-                    sourceFreqs = preset.eqMode.frequenciesHz,
-                    sourceGains = preset.bandGains,
-                    targetFreqs = targetMode.frequenciesHz
-                )
-            }
-            cfg.copy(
-                masterEnabled = true,
-                eqMode = targetMode,
-                activePresetId = preset.id,
-                bandGains = targetBands,
-                bassEnabled = preset.bassEnabled,
-                bassMode = preset.bassMode,
-                bassStrength = preset.bassStrength,
-                virtualizerEnabled = preset.virtualizerEnabled,
-                stereoWidth = preset.stereoWidth,
-                clarityEnabled = preset.clarityBoost > 0,
-                clarityBoost = preset.clarityBoost,
-                loudnessEnabled = preset.loudnessEnabled,
-                outputGainDb = preset.outputGainDb,
-                reverbEnabled = preset.reverbEnabled,
-                reverbSpace = preset.reverbSpace,
-                presetIntensity = preset.presetIntensity,
-                bassIntensity = preset.bassIntensity,
-                clarityIntensity = preset.clarityIntensity,
-                surroundIntensity = preset.surroundIntensity,
-                reverbIntensity = preset.reverbIntensity,
-                masterGateIntensity = preset.masterGateIntensity
-            )
-        }
-        if (!silent) emitMessage("Applied \"${preset.name}\"")
-    }
-
-    fun setPresetIntensity(intensity: EffectIntensity) {
-        mutateActiveConfig { it.copy(presetIntensity = intensity) }
-        emitMessage("Preset & EQ Intensity: ${intensity.label}")
-    }
-
-    fun applyGlobalIntensity(intensity: EffectIntensity) {
-        val analogLvl = when (intensity) {
-            EffectIntensity.SLIGHT -> AnalogXLevel.SLIGHT
-            EffectIntensity.MODERATE -> AnalogXLevel.MODERATE
-            EffectIntensity.EXTREME -> AnalogXLevel.EXTREME
-        }
-        val agcLvl = when (intensity) {
-            EffectIntensity.SLIGHT -> AgcStrength.SLIGHT
-            EffectIntensity.MODERATE -> AgcStrength.MODERATE
-            EffectIntensity.EXTREME -> AgcStrength.EXTREME
-        }
-        val cureLvl = when (intensity) {
-            EffectIntensity.SLIGHT -> CureTechLevel.SLIGHT
-            EffectIntensity.MODERATE -> CureTechLevel.MODERATE
-            EffectIntensity.EXTREME -> CureTechLevel.EXTREME
-        }
-        mutateActiveConfig { cfg ->
-            cfg.copy(
-                presetIntensity = intensity,
-                ddcIntensity = intensity,
-                convolverIntensity = intensity,
-                vseIntensity = intensity,
-                bassIntensity = intensity,
-                clarityIntensity = intensity,
-                dynamicSystemIntensity = intensity,
-                tube6n1jIntensity = intensity,
-                analogXLevel = analogLvl,
-                classicEnhancers = cfg.classicEnhancers.copy(
-                    xBassIntensity = intensity,
-                    xWideIntensity = intensity,
-                    bbeIntensity = intensity,
-                    bbeVivaIntensity = intensity,
-                    crystalizerIntensity = intensity,
-                    am3dIntensity = intensity,
-                    bongioviIntensity = intensity
-                ),
-                surroundIntensity = intensity,
-                differentialIntensity = intensity,
-                imagerIntensity = intensity,
-                reverbIntensity = intensity,
-                modulationIntensity = intensity,
-                agcStrength = agcLvl,
-                mbcIntensity = intensity,
-                fetIntensity = intensity,
-                cureTechLevel = cureLvl,
-                speakerOptIntensity = intensity,
-                masterGateIntensity = intensity
-            )
-        }
-        emitMessage("All DSP modules set to ${intensity.label} mode")
-    }
-
-    fun setDdcIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(ddcIntensity = v) }
-    fun setConvolverIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(convolverIntensity = v) }
-    fun setVseIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(vseIntensity = v) }
-    fun setBassIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(bassIntensity = v) }
-    fun setClarityIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(clarityIntensity = v) }
-    fun setDynamicSystemIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(dynamicSystemIntensity = v) }
-    fun setTube6n1jIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(tube6n1jIntensity = v) }
-    fun setSurroundIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(surroundIntensity = v) }
-    fun setDifferentialIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(differentialIntensity = v) }
-    fun setImagerIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(imagerIntensity = v) }
-    fun setReverbIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(reverbIntensity = v) }
-    fun setModulationIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(modulationIntensity = v) }
-    fun setMbcIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(mbcIntensity = v) }
-    fun setFetIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(fetIntensity = v) }
-    fun setSpeakerOptIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(speakerOptIntensity = v) }
-    fun setMasterGateIntensity(v: EffectIntensity) = mutateActiveConfig { it.copy(masterGateIntensity = v) }
-
-    // --- DDC & Convolver ---
-    fun setDdcEnabled(enabled: Boolean) = mutateActiveConfig { it.copy(ddcEnabled = enabled) }
-    fun selectDdcProfile(id: String) {
-        mutateActiveConfig { it.copy(selectedDdcId = id, ddcEnabled = true) }
-        val name = _uiState.value.allDdcProfiles.firstOrNull { it.id == id }?.modelName ?: "DDC"
-        emitMessage("ViPER-DDC active: $name")
-    }
-
-    fun deleteCustomDdc(id: String) {
-        val updated = _uiState.value.customDdcProfiles.filterNot { it.id == id }
-        _uiState.update { it.copy(customDdcProfiles = updated) }
-        if (_uiState.value.activeConfig.selectedDdcId == id) {
-            mutateActiveConfig { it.copy(selectedDdcId = "ddc_iqoo_tws", ddcEnabled = false) }
-        }
-        viewModelScope.launch { repository.saveCustomDdcs(updated) }
-        emitMessage("Deleted custom DDC profile")
-    }
-
-    fun setConvolverEnabled(enabled: Boolean) = mutateActiveConfig { it.copy(convolverEnabled = enabled) }
-    fun setConvolverCrossChannel(pct: Int) = mutateActiveConfig { it.copy(convolverCrossChannelPct = pct.coerceIn(0, 100)) }
-    fun selectConvolverPreset(preset: ConvolverPreset) {
-        loadConvolverKernelIfCustom(preset)
-        mutateActiveConfig { it.copy(selectedConvolverId = preset.id, convolverEnabled = true) }
-        emitMessage("Convolver loaded: ${preset.name}")
-    }
-
-    fun deleteCustomConvolver(id: String) {
-        val target = _uiState.value.customConvolvers.firstOrNull { it.id == id }
-        val updated = _uiState.value.customConvolvers.filterNot { it.id == id }
-        hybridPlayer.pcmProcessor.removeCustomImpulse(id)
-        _uiState.update { it.copy(customConvolvers = updated) }
-        if (_uiState.value.activeConfig.selectedConvolverId == id) {
-            hybridPlayer.pcmProcessor.ensureBuiltInImpulse("irs_studer_tape")
-            mutateActiveConfig { it.copy(selectedConvolverId = "irs_studer_tape", convolverEnabled = false) }
-        }
-        viewModelScope.launch {
-            withContext(Dispatchers.IO) { FileImportHelper.deleteSavedIrsFile(target?.filePath) }
-            repository.saveCustomConvolvers(updated)
-        }
-        emitMessage("Deleted custom IRS impulse")
-    }
-
-    fun importIrsUri(uri: Uri) {
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { FileImportHelper.importIrsFile(appContext, uri) }
-            result.onSuccess { imported ->
-                hybridPlayer.pcmProcessor.loadCustomImpulse(imported.preset.id, imported.leftKernel, imported.rightKernel)
-                val updated = listOf(imported.preset) + _uiState.value.customConvolvers
-                _uiState.update { it.copy(customConvolvers = updated) }
-                repository.saveCustomConvolvers(updated)
-                mutateActiveConfig { it.copy(selectedConvolverId = imported.preset.id, convolverEnabled = true) }
-                emitMessage("Imported IRS: ${imported.preset.name}")
-            }.onFailure { err ->
-                emitMessage(err.localizedMessage ?: "Failed to import IRS file")
-            }
-        }
-    }
-
-    fun importVdcUri(uri: Uri) {
-        viewModelScope.launch {
-            val result = withContext(Dispatchers.IO) { FileImportHelper.importVdcFile(appContext, uri) }
-            result.onSuccess { ddc ->
-                val updated = listOf(ddc) + _uiState.value.customDdcProfiles
-                _uiState.update { it.copy(customDdcProfiles = updated) }
-                repository.saveCustomDdcs(updated)
-                mutateActiveConfig { it.copy(selectedDdcId = ddc.id, ddcEnabled = true) }
-                emitMessage("Imported DDC: ${ddc.modelName}")
-            }.onFailure { err ->
-                emitMessage(err.localizedMessage ?: "Failed to import .vdc file")
-            }
-        }
-    }
-
-    // --- Tone, Bass, Clarity, Analog & Classic Enhancers ---
-    fun setVseEnabled(en: Boolean) = mutateActiveConfig { it.copy(vseEnabled = en) }
-    fun setVseStrength(v: Int) = mutateActiveConfig { it.copy(vseStrength = v.coerceIn(0, 100), vseEnabled = v > 0 || it.vseEnabled) }
-    fun setBassEnabled(en: Boolean) = mutateActiveConfig { it.copy(bassEnabled = en) }
-    fun setBassMode(m: BassMode) = mutateActiveConfig { it.copy(bassMode = m, bassEnabled = true) }
-    fun setBassFrequency(hz: Int) = mutateActiveConfig { it.copy(bassFrequencyHz = hz.coerceIn(40, 100), bassEnabled = true) }
-    fun setBassStrength(s: Int) = mutateActiveConfig { it.copy(bassStrength = s.coerceIn(0, 100), bassEnabled = s > 0 || it.bassEnabled) }
-    fun setClarityEnabled(en: Boolean) = mutateActiveConfig { it.copy(clarityEnabled = en) }
-    fun setClarityMode(m: ClarityMode) = mutateActiveConfig { it.copy(clarityMode = m, clarityEnabled = true) }
-    fun setClarityBoost(v: Int) = mutateActiveConfig { it.copy(clarityBoost = v.coerceIn(0, 100), clarityEnabled = v > 0 || it.clarityEnabled) }
-    fun setDynamicSystemEnabled(en: Boolean) = mutateActiveConfig { it.copy(dynamicSystemEnabled = en) }
-    fun setDynamicSystemDevice(d: DynamicSystemDevice) = mutateActiveConfig { it.copy(dynamicSystemDevice = d, dynamicSystemEnabled = true) }
-    fun setDynamicBassPct(v: Int) = mutateActiveConfig { it.copy(dynamicBassPct = v.coerceIn(0, 100), dynamicSystemEnabled = true) }
-    fun setTube6n1jEnabled(en: Boolean) = mutateActiveConfig { it.copy(tube6n1jEnabled = en) }
-    fun setAnalogXEnabled(en: Boolean) = mutateActiveConfig { it.copy(analogXEnabled = en) }
-    fun setAnalogXLevel(lvl: AnalogXLevel) = mutateActiveConfig { it.copy(analogXLevel = lvl, analogXEnabled = true) }
-    fun updateClassicEnhancers(transform: (ClassicEnhancersConfig) -> ClassicEnhancersConfig) =
-        mutateActiveConfig { it.copy(classicEnhancers = transform(it.classicEnhancers)) }
-
-    // --- Spatial, Reverb & Modulation ---
-    fun setVirtualizerEnabled(en: Boolean) = mutateActiveConfig { it.copy(virtualizerEnabled = en) }
-    fun setStereoWidth(v: Int) = mutateActiveConfig { it.copy(stereoWidth = v.coerceIn(0, 100), virtualizerEnabled = v > 0 || it.virtualizerEnabled) }
-    fun setMidImageStrength(v: Int) = mutateActiveConfig { it.copy(midImageStrength = v.coerceIn(0, 100), virtualizerEnabled = true) }
-    fun setDifferentialSurroundEnabled(en: Boolean) = mutateActiveConfig { it.copy(differentialSurroundEnabled = en) }
-    fun setDifferentialDelayMs(ms: Int) = mutateActiveConfig { it.copy(differentialDelayMs = ms.coerceIn(1, 20), differentialSurroundEnabled = true) }
-    fun setVheEnabled(en: Boolean) = mutateActiveConfig { it.copy(vheEnabled = en) }
-    fun setVheQuality(q: VheQuality) = mutateActiveConfig { it.copy(vheQuality = q, vheEnabled = true) }
-    fun setStereoImagerEnabled(en: Boolean) = mutateActiveConfig { it.copy(stereoImagerEnabled = en) }
-    fun setImagerBands(low: Int, mid: Int, high: Int) = mutateActiveConfig {
-        it.copy(
-            imagerLowWidth = low.coerceIn(0, 100),
-            imagerMidWidth = mid.coerceIn(0, 100),
-            imagerHighWidth = high.coerceIn(0, 100),
-            stereoImagerEnabled = true
-        )
-    }
-    fun setReverbEnabled(en: Boolean) = mutateActiveConfig {
-        it.copy(
-            reverbEnabled = en,
-            reverbSpace = if (en && it.reverbSpace == ReverbSpace.NONE) ReverbSpace.SMALL_ROOM else it.reverbSpace
-        )
-    }
-    fun setReverbSpace(space: ReverbSpace) = mutateActiveConfig { it.copy(reverbSpace = space, reverbEnabled = space != ReverbSpace.NONE) }
-    fun setReverbRoomSize(v: Int) = mutateActiveConfig { it.copy(reverbRoomSize = v.coerceIn(0, 100)) }
-    fun setReverbSoundField(v: Int) = mutateActiveConfig { it.copy(reverbSoundField = v.coerceIn(0, 100)) }
-    fun setReverbDamping(v: Int) = mutateActiveConfig { it.copy(reverbDamping = v.coerceIn(0, 100)) }
-    fun setReverbWetSignal(v: Int) = mutateActiveConfig { it.copy(reverbWetSignal = v.coerceIn(0, 100), reverbEnabled = v > 0 || it.reverbEnabled) }
-    fun setReverbDrySignal(v: Int) = mutateActiveConfig { it.copy(reverbDrySignal = v.coerceIn(0, 100)) }
-    fun setModulationEffect(fx: ModulationEffect) = mutateActiveConfig { it.copy(modulationEffect = fx) }
-    fun setModulationDepth(v: Int) = mutateActiveConfig { it.copy(modulationDepth = v.coerceIn(0, 100)) }
-    fun setModulationRate(v: Int) = mutateActiveConfig { it.copy(modulationRate = v.coerceIn(0, 100)) }
-
-    // --- Dynamics, Protection & Master Gate ---
-    fun setAgcEnabled(en: Boolean) = mutateActiveConfig { it.copy(agcEnabled = en) }
-    fun setAgcStrength(s: AgcStrength) = mutateActiveConfig { it.copy(agcStrength = s, agcEnabled = true) }
-    fun setAgcMaxGainX(x: Int) = mutateActiveConfig { it.copy(agcMaxGainX = x.coerceIn(1, 16), agcEnabled = true) }
-    fun setAgcMaxOutputDb(db: Float) = mutateActiveConfig { it.copy(agcMaxOutputDb = ((db * 2f).roundToInt() / 2f).coerceIn(-12f, 0f), agcEnabled = true) }
-    fun setTargetLufs(lufs: Float) = mutateActiveConfig { it.copy(targetLufs = ((lufs * 2f).roundToInt() / 2f).coerceIn(-18f, -9f), agcEnabled = true) }
-    fun setMbcEnabled(en: Boolean) = mutateActiveConfig { it.copy(mbcEnabled = en) }
-    fun updateMbcBand(idx: Int, transform: (MbcBandConfig) -> MbcBandConfig) = mutateActiveConfig { cfg ->
-        if (idx !in cfg.mbcBands.indices) return@mutateActiveConfig cfg
-        val list = cfg.mbcBands.toMutableList().apply { this[idx] = transform(this[idx]) }
-        cfg.copy(mbcBands = list)
-    }
-    fun updateFetCompressor(transform: (FetCompressorConfig) -> FetCompressorConfig) =
-        mutateActiveConfig { it.copy(fetCompressor = transform(it.fetCompressor)) }
-    fun setCureTechEnabled(en: Boolean) = mutateActiveConfig { it.copy(cureTechEnabled = en) }
-    fun setCureTechLevel(l: CureTechLevel) = mutateActiveConfig { it.copy(cureTechLevel = l, cureTechEnabled = true) }
-    fun setSpeakerOptimization(en: Boolean) = mutateActiveConfig { it.copy(speakerOptimizationEnabled = en) }
-    fun setLoudnessEnabled(en: Boolean) = mutateActiveConfig { it.copy(loudnessEnabled = en) }
-    fun setOutputGainDb(db: Float) = mutateActiveConfig { it.copy(outputGainDb = ((db * 2f).roundToInt() / 2f).coerceIn(-12f, 10f)) }
-    fun setChannelPan(pan: Float) = mutateActiveConfig { it.copy(channelPan = ((pan * 20f).roundToInt() / 20f).coerceIn(-1f, 1f)) }
-    fun setLimiterEnabled(en: Boolean) = mutateActiveConfig { it.copy(limiterEnabled = en) }
-    fun setLimiterThresholdDb(db: Float) = mutateActiveConfig { it.copy(limiterThresholdDb = ((db * 2f).roundToInt() / 2f).coerceIn(-12f, 0f)) }
-    fun setGlobalMixMode(en: Boolean) {
-        mutateActiveConfig { it.copy(globalMixMode = en) }
-        emitMessage(if (en) "Global Output Mix (#0) active" else "Media Session Hook mode active")
-    }
-    fun setAutoSwitchRoute(en: Boolean) = mutateActiveConfig { it.copy(autoSwitchRoute = en) }
-
-    fun setAudioQuality(quality: HiResAudioQuality) {
-        mutateActiveConfig { it.copy(audioQuality = quality) }
-        val pb = _uiState.value.playbackState
-        if (pb.isPlaying && !pb.isLocalTrack) {
-            hybridPlayer.stop()
-            toggleAuditionSynth()
-        }
-        val msg = if (pb.isPlaying && pb.isLocalTrack) {
-            "Hi-Res Synth target set to ${quality.label} (local track uses native ${pb.activeSampleRateHz / 1000} kHz)"
-        } else {
-            "Hi-Res Engine: ${quality.label} (${quality.bitrateLabel})"
-        }
-        emitMessage(msg)
-    }
-
-    fun setAutoHeadroomProtection(en: Boolean) {
-        mutateActiveConfig { it.copy(autoHeadroomProtection = en) }
-        emitMessage(
-            if (en) "Auto Headroom Clarity Protection ON (zero-clipping)"
-            else "Auto Headroom Protection OFF (raw gain)"
-        )
-    }
-
-    // --- Hybrid Audio Player (Synth + Local File SAF) ---
-    fun toggleAuditionSynth() {
-        hybridPlayer.toggleAuditionSynth(
-            onSessionReady = { sid, bitrate ->
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    engine.setLocalPcmBusActive(true, sid, bitrate)
-                }
-            },
-            onStopped = {
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    engine.setLocalPcmBusActive(false)
-                }
-            }
-        )
-    }
-
-    fun playLocalAudioUri(uri: Uri) {
-        val title = FileImportHelper.queryDisplayName(appContext, uri).substringBeforeLast('.')
-        hybridPlayer.playLocalTrack(
-            context = appContext,
-            uri = uri,
-            title = title,
-            onSessionReady = { sid, bitrate ->
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    engine.setLocalPcmBusActive(true, sid, bitrate)
-                }
-            },
-            onError = { msg ->
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    engine.setLocalPcmBusActive(false)
-                    emitMessage(msg)
-                }
-            },
-            onStopped = {
-                viewModelScope.launch(Dispatchers.Main.immediate) {
-                    engine.setLocalPcmBusActive(false)
-                }
-            }
-        )
-        emitMessage("Playing \"$title\" through 32-bit Hi-Res PCM DSP")
-    }
-
-    fun stopLocalPlayback() {
-        hybridPlayer.stop {
-            viewModelScope.launch(Dispatchers.Main.immediate) {
-                engine.setLocalPcmBusActive(false)
-            }
-        }
-    }
-
-    // --- Presets & Per-App Rules ---
-    fun toggleForegroundService() {
-        val running = _uiState.value.diagnostics.foregroundServiceRunning
-        if (running) {
-            ViperDspService.stop(appContext)
-            emitMessage("Background DSP service stopped")
-        } else {
-            ViperDspService.start(appContext, _uiState.value.activePresetName)
-            emitMessage("Background DSP service started")
-        }
-    }
-
-    fun setCategoryFilter(c: PresetCategory) = _uiState.update { it.copy(selectedCategory = c) }
-    fun setSearchQuery(q: String) = _uiState.update { it.copy(searchQuery = q) }
-    fun setSavePresetDialogVisible(v: Boolean) = _uiState.update { it.copy(showSavePresetDialog = v) }
-
-    fun saveCustomPreset(name: String, subtitle: String) {
-        val trimmed = name.trim()
-        if (trimmed.isEmpty()) return
-        val cfg = _uiState.value.activeConfig
-        val preset = SoundPreset(
-            id = "custom_${UUID.randomUUID().toString().take(8)}",
-            name = trimmed,
-            subtitle = subtitle.trim().ifBlank { "Custom ${_uiState.value.selectedRoute.shortLabel} (${cfg.eqMode.shortLabel}) profile" },
-            category = PresetCategory.CUSTOM,
-            eqMode = cfg.eqMode,
-            bandGains = cfg.bandGains.toList(),
-            bassEnabled = cfg.bassEnabled,
-            bassMode = cfg.bassMode,
-            bassStrength = cfg.bassStrength,
-            virtualizerEnabled = cfg.virtualizerEnabled,
-            stereoWidth = cfg.stereoWidth,
-            clarityBoost = cfg.clarityBoost,
-            loudnessEnabled = cfg.loudnessEnabled,
-            outputGainDb = cfg.outputGainDb,
-            reverbEnabled = cfg.reverbEnabled,
-            reverbSpace = cfg.reverbSpace,
-            presetIntensity = cfg.presetIntensity,
-            bassIntensity = cfg.bassIntensity,
-            clarityIntensity = cfg.clarityIntensity,
-            surroundIntensity = cfg.surroundIntensity,
-            reverbIntensity = cfg.reverbIntensity,
-            masterGateIntensity = cfg.masterGateIntensity,
-            isCustom = true
-        )
-        val updated = listOf(preset) + _uiState.value.customPresets
-        _uiState.update { it.copy(customPresets = updated, showSavePresetDialog = false) }
-        mutateActiveConfig { it.copy(activePresetId = preset.id) }
-        viewModelScope.launch { repository.saveCustomPresets(updated) }
-        emitMessage("Saved custom profile \"$trimmed\"")
-    }
-
-    fun deleteCustomPreset(id: String) {
-        val updated = _uiState.value.customPresets.filterNot { it.id == id }
-        _uiState.update { it.copy(customPresets = updated) }
-        viewModelScope.launch { repository.saveCustomPresets(updated) }
-        emitMessage("Deleted custom profile")
-    }
-
-    fun addOrUpdatePerAppRule(appLabel: String, packageName: String, presetId: String) {
-        val pkg = packageName.trim()
-        if (pkg.isEmpty()) return
-        val label = appLabel.trim().ifBlank { pkg.substringAfterLast('.') }
-        val newRule = PerAppProfileRule(UUID.randomUUID().toString().take(8), label, pkg, presetId)
-        val updated = _uiState.value.perAppRules.filterNot { it.packageName.equals(pkg, ignoreCase = true) } + newRule
-        _uiState.update { it.copy(perAppRules = updated) }
-        viewModelScope.launch { repository.savePerAppRules(updated) }
-        emitMessage("Saved per-app rule for $label")
-    }
-
-    fun deletePerAppRule(id: String) {
-        val updated = _uiState.value.perAppRules.filterNot { it.id == id }
-        _uiState.update { it.copy(perAppRules = updated) }
-        viewModelScope.launch { repository.savePerAppRules(updated) }
-    }
-
-    fun clearSnackbar() = _uiState.update { it.copy(snackbarMessage = null) }
-
-    private fun emitMessage(message: String) = _uiState.update { it.copy(snackbarMessage = message) }
-
-    private fun loadConvolverKernelIfCustom(preset: ConvolverPreset?) {
-        if (preset == null) return
-        val path = preset.filePath
-        if (preset.isCustom && path != null) {
-            viewModelScope.launch(Dispatchers.IO) {
-                FileImportHelper.loadSavedIrsKernels(path)?.let { (l, r) ->
-                    hybridPlayer.pcmProcessor.loadCustomImpulse(preset.id, l, r)
-                }
-            }
-        } else {
-            hybridPlayer.pcmProcessor.ensureBuiltInImpulse(preset.id)
-        }
-    }
-
-    private fun pushConfigToEngines(config: DspConfig) {
-        val ddc = _uiState.value.allDdcProfiles.firstOrNull { it.id == config.selectedDdcId }
-        val conv = _uiState.value.allConvolvers.firstOrNull { it.id == config.selectedConvolverId }
-        hybridPlayer.updateConfig(
-            config = config,
-            ddcCurve10 = ddc?.correction10BandDb,
-            isSpeakerRoute = _uiState.value.selectedRoute == OutputRoute.SPEAKER
-        )
-        engine.applyConfig(config, ddc, conv)
-    }
-
-    private fun mutateActiveConfig(persist: Boolean = true, transform: (DspConfig) -> DspConfig) {
-        val route = _uiState.value.selectedRoute
-        val updated = transform(_uiState.value.activeConfig)
-        _uiState.update { state -> state.copy(routeConfigs = state.routeConfigs + (route to updated)) }
-        pushConfigToEngines(updated)
-        if (persist) {
-            saveDebounceJob?.cancel()
-            saveDebounceJob = viewModelScope.launch {
-                delay(220)
-                repository.saveConfig(route, updated)
-            }
-        }
-    }
-
-    override fun onCleared() {
-        hybridPlayer.stop()
-        engine.setLocalPcmBusActive(false)
-        super.onCleared()
+        internal fun fileName(name: String): String =
+            name.replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_").trim().trim('.').take(60).ifEmpty { "Preset" }
     }
 }

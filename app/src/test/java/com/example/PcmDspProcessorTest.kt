@@ -59,7 +59,6 @@ class PcmDspProcessorTest {
         fetCompressor = FetCompressorConfig(enabled = false),
         cureTechEnabled = false,
         speakerOptimizationEnabled = false,
-        loudnessEnabled = false,
         outputGainDb = 0f,
         channelPan = 0f,
         limiterEnabled = false,
@@ -997,9 +996,9 @@ class PcmDspProcessorTest {
             silenceAfterSwitch, 2048, sr,
             baseDryConfig().copy(convolverEnabled = true, selectedConvolverId = "custom_delta")
         )
-        // Preserve continuous DC-blocker state across IR switches, so exclude its slow 0.9993^n
-        // decay by checking frame-to-frame AC deltas across [1..2047] (leaked 600 Hz tail would be ~0.015f).
-        val leakedAcStep = (1 until 2048).maxOf { frame ->
+        // The old response keeps playing for one block (512) and is then faded out within 8 ms, because cutting it off
+        // would click. After that nothing may be left: a leaked 600 Hz tail would last until frame 2048.
+        val leakedAcStep = (1024 until 2048).maxOf { frame ->
             maxOf(
                 abs(silenceAfterSwitch[frame * 2] - silenceAfterSwitch[(frame - 1) * 2]),
                 abs(silenceAfterSwitch[frame * 2 + 1] - silenceAfterSwitch[(frame - 1) * 2 + 1])

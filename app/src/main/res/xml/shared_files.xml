@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Presets the user shares are written here first. Nothing else of the app is reachable. -->
+<paths>
+    <cache-path
+        name="shared"
+        path="shared/" />
+</paths>

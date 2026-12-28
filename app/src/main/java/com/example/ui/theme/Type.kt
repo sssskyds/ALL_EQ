@@ -78,8 +78,8 @@ val Typography = Typography(
     bodySmall = TextStyle(
         fontFamily = InterFontFamily,
         fontWeight = FontWeight.Normal,
-        fontSize = 11.sp,
-        lineHeight = 15.sp
+        fontSize = 12.sp,
+        lineHeight = 16.sp
     ),
     labelLarge = TextStyle(
         fontFamily = JetBrainsMonoFontFamily,
@@ -98,8 +98,8 @@ val Typography = Typography(
     labelSmall = TextStyle(
         fontFamily = JetBrainsMonoFontFamily,
         fontWeight = FontWeight.Medium,
-        fontSize = 9.5.sp,
-        lineHeight = 12.sp,
-        letterSpacing = 0.3.sp
+        fontSize = 10.5.sp,
+        lineHeight = 14.sp,
+        letterSpacing = 0.2.sp
     )
 )

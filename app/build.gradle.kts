@@ -81,6 +81,19 @@ secrets {
 
 googleServices { missingGoogleServicesStrategy = MissingGoogleServicesStrategy.WARN }
 
+// The debug key is not in git. AI Studio brings its own; everywhere else a missing one is created with Android's
+// standard values. An existing file is never touched.
+val createMissingDebugKeystore by tasks.registering(Exec::class) {
+  val keystore = rootProject.file("debug.keystore")
+  onlyIf { !keystore.exists() }
+  commandLine(
+    File(System.getProperty("java.home"), "bin/keytool").path, "-genkeypair", "-keystore", keystore.path,
+    "-storepass", "android", "-alias", "androiddebugkey", "-keypass", "android",
+    "-keyalg", "RSA", "-keysize", "2048", "-validity", "10000", "-dname", "CN=Android Debug,O=Android,C=US"
+  )
+}
+tasks.matching { it.name.startsWith("validateSigningDebug") }.configureEach { dependsOn(createMissingDebugKeystore) }
+
 // Some unused dependencies are commented out below instead of being removed.
 // This makes it easy to add them back in the future if needed.
 dependencies {

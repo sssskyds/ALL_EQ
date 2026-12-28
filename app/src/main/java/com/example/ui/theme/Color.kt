@@ -32,4 +32,4 @@ val ViperCoralContainer = Color(0xFF361214)
 // Typography Inks
 val ViperInkPrimary = Color(0xFFF2F5F9)
 val ViperInkSecondary = Color(0xFF94A3B8)
-val ViperInkMuted = Color(0xFF64748B)
+val ViperInkMuted = Color(0xFF8292A8)
