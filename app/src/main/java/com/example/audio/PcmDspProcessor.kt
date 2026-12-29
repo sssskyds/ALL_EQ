@@ -37,18 +37,9 @@ import com.example.model.DspConfig
 import com.example.model.EffectIntensity
 import com.example.model.ModulationEffect
 import com.example.model.ReverbSpace
-import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-
-data class AudioFrameAnalysis(
-    val spectrum32: List<Float>,
-    val bassEnergy: Float,
-    val midEnergy: Float,
-    val trebleEnergy: Float,
-    val beatIntensity: Float
-)
 
 /** Levels at the end of the chain since the previous reading. */
 data class OutputLevels(
@@ -94,7 +85,8 @@ class DspPlan internal constructor(
  * One thread calls [process]. [prepare] and the impulse functions may be called from any other thread.
  */
 class PcmDspProcessor {
-    private val impulses = ConcurrentHashMap<String, ImpulseData>()
+    /** Imported impulse responses, the last one loaded at the end. They can be large, so only a few are kept. */
+    private val impulses = LinkedHashMap<String, ImpulseData>()
     private val kernels = LinkedHashMap<Pair<String, Int>, ConvolutionKernel>()
 
     private var plan: DspPlan? = null
@@ -138,7 +130,6 @@ class PcmDspProcessor {
     private var bypassDelay = 0
 
     private val analyzer = SpectrumAnalyzer()
-    private var bassAverage = 0.08f
 
     @Volatile
     private var resetRequested = false
@@ -162,17 +153,15 @@ class PcmDspProcessor {
     fun loadCustomImpulse(id: String, leftIr: FloatArray, rightIr: FloatArray, sampleRate: Int = 48_000) =
         loadImpulse(ImpulseData(id, sampleRate, listOf(leftIr, rightIr)))
 
-    fun loadImpulse(data: ImpulseData) {
+    fun loadImpulse(data: ImpulseData): Unit = synchronized(kernels) {
+        impulses.remove(data.id)
         impulses[data.id] = data
-        synchronized(kernels) { kernels.keys.removeAll { it.first == data.id } }
+        while (impulses.size > MAX_IMPULSES) impulses.remove(impulses.keys.first())
+        kernels.keys.removeAll { it.first == data.id }
     }
 
-    fun hasImpulse(id: String): Boolean = SyntheticImpulses.isBuiltIn(id) || impulses.containsKey(id)
-
-    fun removeCustomImpulse(id: String) {
-        impulses.remove(id)
-        synchronized(kernels) { kernels.keys.removeAll { it.first == id } }
-    }
+    /** False for an imported one that has to be loaded first. */
+    fun hasImpulse(id: String): Boolean = SyntheticImpulses.isBuiltIn(id) || synchronized(kernels) { impulses.containsKey(id) }
 
     private fun kernelFor(id: String, rate: Int): ConvolutionKernel? = synchronized(kernels) {
         val key = id to rate
@@ -479,24 +468,14 @@ class PcmDspProcessor {
         return levels
     }
 
-    /** The current spectrum. For the screen that draws it, about 30 times per second; not the audio thread. */
-    fun analyze(): AudioFrameAnalysis {
-        val bars = analyzer.read()
-        fun mean(from: Int, to: Int): Float {
-            var sum = 0f
-            for (i in from until to) sum += bars[i]
-            return sum / (to - from)
-        }
-        val bass = mean(0, 8)
-        val onset = ((bass - bassAverage * 1.06f) * 5f).coerceIn(0f, 1f)
-        bassAverage = bassAverage * 0.86f + bass * 0.14f
-        return AudioFrameAnalysis(bars.asList(), bass, mean(8, 20), mean(20, 32), max(onset, bass * 0.6f).coerceIn(0f, 1f))
-    }
+    /** The height of each bar, 0 to 1. For the screen that draws it, about 30 times per second; not the audio thread. */
+    fun spectrum(): List<Float> = analyzer.read().asList()
 
     private companion object {
         const val CHUNK = 256
         const val RAMP_SECONDS = 0.008
         const val MAX_EXACT_FILTERS = 96
+        const val MAX_IMPULSES = 4
         const val MAX_KERNELS = 3
         const val MIN_RATE = 4_000
         const val MAX_RATE = 192_000

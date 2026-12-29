@@ -79,6 +79,4 @@ object PresetCatalog {
         ConvolverPreset("irs_nearfield", "Nearfield Presence", "Slightly dry mids with clear presence", channels = 2, eqSignature10Band = listOf(0.5f, 0.5f, 0.0f, -0.5f, 0.0f, 0.5f, 1.0f, 1.2f, 1.0f, 0.8f)),
         ConvolverPreset("irs_quad_surround", "Concert Hall", "Long hall with reflections crossing between the ears", channels = 4, eqSignature10Band = listOf(1.5f, 1.2f, 0.5f, 0.2f, 0.5f, 1.0f, 1.8f, 2.2f, 2.5f, 2.0f))
     )
-
-    val spatialConvolverIds: Set<String> = setOf("irs_dolby_hall", "irs_quad_surround")
 }

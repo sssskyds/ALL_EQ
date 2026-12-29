@@ -276,7 +276,7 @@ fun rememberLiveAudio(player: HybridAudioPlayer, isPlaying: Boolean): LiveAudio 
         var clippedFor = 0
         while (true) {
             delay(FRAME_MS)
-            live.spectrum = withContext(Dispatchers.Default) { processor.analyze().spectrum32 }
+            live.spectrum = withContext(Dispatchers.Default) { processor.spectrum() }
             val now = processor.takeLevels()
             // Falls slowly enough to be read.
             live.peakDb = max(now.peakDb, live.peakDb - 0.8f)

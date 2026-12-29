@@ -1,19 +1,27 @@
 package com.example.audio
 
+import android.app.Activity
 import android.app.Application
 import android.app.Notification
 import android.app.NotificationManager
+import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageInfo
 import android.content.pm.ServiceInfo
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.audiofx.AudioEffect
+import android.os.Binder
+import android.os.Bundle
+import android.os.IInterface
 import android.os.Looper
 import androidx.datastore.preferences.core.PreferenceDataStoreFactory
 import androidx.datastore.preferences.preferencesDataStoreFile
 import androidx.test.core.app.ApplicationProvider
+import com.example.MainActivity
 import com.example.audio.player.PlayerStatus
 import com.example.data.DspRepository
 import com.example.data.StoredDspState
@@ -39,8 +47,13 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.android.controller.ServiceController
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
 import org.robolectric.shadows.AudioDeviceInfoBuilder
+import org.robolectric.shadows.ShadowService
+import java.lang.reflect.Proxy
 import java.time.Duration
+import java.util.concurrent.CopyOnWriteArrayList
 
 /** Starts the process from scratch, as Android would. */
 internal fun forgetProcess() {
@@ -90,13 +103,17 @@ class AudioGraphTest {
 
     private fun start(stored: StoredDspState? = null): AudioGraph {
         if (stored != null) storeSettings(app, stored)
-        return ViperEngineHolder.get(app).also { g -> until("settings are loaded") { g.controller.state.value.loaded } }
+        return ViperEngineHolder.get(app).also { g ->
+            until("settings are loaded") { g.controller.state.value.loaded }
+            idle()
+        }
     }
 
     private fun settings(change: AppSettings) = StoredDspState(settings = change)
 
     /** Runs the service the way Android would after `startForegroundService`. Null if nothing was started. */
     private fun runService(): ViperDspService? {
+        idle()
         while (true) {
             val intent = shadowOf(app).nextStartedService ?: break
             val c = service?.withIntent(intent) ?: Robolectric.buildService(ViperDspService::class.java, intent).create().also { service = it }
@@ -188,6 +205,18 @@ class AudioGraphTest {
     }
 
     @Test
+    fun `the notification appears when the user allows it later`() {
+        start(settings(AppSettings(backgroundEnabled = true)))
+        runService()
+        // This is what Android does before it is allowed.
+        notifications.cancel(4041)
+        val activity = Robolectric.buildActivity(MainActivity::class.java).setup()
+        runService()
+        assertNotNull(shown())
+        activity.close()
+    }
+
+    @Test
     fun `switching the background mode off ends the service`() {
         val g = start(settings(AppSettings(backgroundEnabled = true)))
         runService()
@@ -245,6 +274,54 @@ class AudioGraphTest {
         press("Stop playing")
         assertEquals("Flat Reference", shown()!!.title)
         assertFalse(shadowOf(service).isStoppedBySelf)
+    }
+
+    /** Notes the purposes that a service names to Android. */
+    @Implements(Service::class)
+    class PurposeShadow : ShadowService() {
+        @Implementation(minSdk = 29)
+        override fun startForeground(id: Int, notification: Notification, foregroundServiceType: Int) {
+            purposes += foregroundServiceType
+            super.startForeground(id, notification, foregroundServiceType)
+        }
+
+        companion object {
+            val purposes = ArrayList<Int>()
+        }
+    }
+
+    /** Android ends a capture as soon as the service that does it does not name it as a purpose anymore. */
+    @Test
+    @Config(shadows = [PurposeShadow::class])
+    fun `the service names the capture as its purpose for as long as it lasts`() {
+        PurposeShadow.purposes.clear()
+        shadowOf(app.packageManager).installPackage(PackageInfo().apply {
+            packageName = "org.example.music"
+            applicationInfo = ApplicationInfo().also { it.packageName = packageName }
+        })
+        val calls = CopyOnWriteArrayList<String>()
+        val permission = Class.forName("android.media.projection.IMediaProjection")
+        val projection = Proxy.newProxyInstance(javaClass.classLoader, arrayOf(permission)) { _, method, _ ->
+            calls += method.name
+            when (method.returnType) {
+                Boolean::class.java -> true
+                Int::class.java -> 0
+                else -> null
+            }
+        }
+        val answer = Bundle().apply {
+            putBinder("android.media.projection.extra.EXTRA_MEDIA_PROJECTION", Binder().also { it.attachInterface(projection as IInterface, permission.name) })
+        }
+        val g = start(settings(AppSettings(backgroundEnabled = true)))
+        runService()
+        assertTrue(ViperDspService.startCapture(app, "org.example.music", Activity.RESULT_OK, Intent().putExtras(answer)))
+        runService()
+        // It does not last long here, because Robolectric cannot capture.
+        until("the permission is given back") { "stop" in calls }
+        idle()
+        assertNull(g.projection.value)
+        val capturing = PurposeShadow.purposes.map { it and ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION != 0 }
+        assertEquals("without a gap", listOf(false, true, false), capturing.filterIndexed { i, it -> i == 0 || it != capturing[i - 1] })
     }
 
     @Test

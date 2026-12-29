@@ -257,6 +257,16 @@ class SignalChainTest {
     }
 
     @Test
+    fun `only the impulse responses used last stay in memory`() {
+        val p = PcmDspProcessor()
+        repeat(12) { p.loadCustomImpulse("file $it", floatArrayOf(1f), floatArrayOf(1f)) }
+        val kept = (0 until 12).filter { p.hasImpulse("file $it") }
+        assertEquals((12 - kept.size until 12).toList(), kept)
+        assertTrue("enough for a comparison while a rule is in use", kept.size in 3..6)
+        assertTrue(p.hasImpulse(PresetCatalog.DEFAULT_CONVOLVER_ID))
+    }
+
+    @Test
     fun `an impulse response that is not loaded changes nothing`() {
         val x = music(48_000, 0.2, 0.1)
         assertArrayEquals(x, run(PcmDspProcessor(), x, 48_000, DRY.copy(convolverEnabled = true, selectedConvolverId = "gone")), 0f)
@@ -412,8 +422,8 @@ class SignalChainTest {
             val hz = SpectrumAnalyzer.CENTERS_HZ[bar].coerceAtMost(19_500.0)
             val p = PcmDspProcessor()
             run(p, sine(hz, rate, rate / 2, 0.5), rate, DRY)
-            var bars = p.analyze().spectrum32
-            repeat(8) { bars = p.analyze().spectrum32 }
+            var bars = p.spectrum()
+            repeat(8) { bars = p.spectrum() }
             assertEquals("$hz Hz at $rate Hz lights bar", bar, bars.indexOf(bars.max()))
             assertEquals("height at $hz Hz", (66.0 - 6.0) / 66.0, bars.max().toDouble(), 0.05)
         }

@@ -176,7 +176,7 @@ private fun ToneSection(c: DspConfig, edit: Edit) {
     }
 
     StudioModuleCard(
-        "Spectrum Extension (VSE)", "Adds overtones that MP3, AAC and OGG files lose", Icons.Filled.GraphicEq, ViperEmerald, c.vseEnabled, "switch_vse",
+        "Spectrum Extension (VSE)", "Adds new overtones to the treble. MP3, AAC and OGG files often lose theirs", Icons.Filled.GraphicEq, ViperEmerald, c.vseEnabled, "switch_vse",
         { on -> edit(null) { it.copy(vseEnabled = on) } }, badge = SIMPLER, note = "Other apps get more treble instead of new overtones."
     ) {
         IntensityModeRow(c.vseIntensity, ViperEmerald, tagPrefix = "vse_intensity") { v -> edit(null) { it.copy(vseIntensity = v) } }
@@ -234,7 +234,7 @@ private val enhancers = listOf(
     Enhancer("BBE ViVA Spatializer", "Wider stereo with more presence", "bbe_viva", ViperCyan, { it.bbeVivaEnabled }, { it.bbeVivaLevel }, { it.bbeVivaIntensity }) { c, on, l, i ->
         c.copy(bbeVivaEnabled = on, bbeVivaLevel = l, bbeVivaIntensity = i)
     },
-    Enhancer("Crystalizer", "Livelier attacks. Other apps get its tone only", "crystalizer", ViperEmerald, { it.crystalizerEnabled }, { it.crystalizerLevel }, { it.crystalizerIntensity }) { c, on, l, i ->
+    Enhancer("Crystalizer", "Stronger bass and treble", "crystalizer", ViperEmerald, { it.crystalizerEnabled }, { it.crystalizerLevel }, { it.crystalizerIntensity }) { c, on, l, i ->
         c.copy(crystalizerEnabled = on, crystalizerLevel = l, crystalizerIntensity = i)
     },
     Enhancer("AM3D Audio Enhancer", "Fuller sound", "am3d", ViperAmber, { it.am3dEnabled }, { it.am3dLevel }, { it.am3dIntensity }) { c, on, l, i ->

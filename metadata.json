@@ -1,6 +1,6 @@
 {
   "name": "ViperFX EQ",
-  "description": "Non-root ViPER4Android-inspired DSP suite with 10/15/20/25/31-band & Dynamic EQ, 32 presets, ViPER-DDC, Partitioned FFT Convolver, Spatial & Reverb FX, and 32-bit float Hi-Res engine.",
+  "description": "Equalizer and sound effects for all apps, without root: 10 to 31 bands, dynamic and parametric equalizer, AutoEq headphone corrections, convolver, surround, dynamics, per-app and per-output sound, and a player with every effect in full quality.",
   "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+  "majorCapabilities": []
 }

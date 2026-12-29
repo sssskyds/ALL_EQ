@@ -6,12 +6,12 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioFocusRequest
 import android.media.AudioManager
-import android.net.Uri
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
 import androidx.core.content.ContextCompat
+import androidx.core.net.toUri
 import com.example.audio.dsp.DspSetup
 import com.example.audio.player.AudioTrackSink
 import com.example.audio.player.DemoSource
@@ -37,7 +37,7 @@ import kotlinx.coroutines.launch
  */
 class HybridAudioPlayer(
     private val context: Context,
-    openTrack: (Track) -> PcmSource = { FileSource(context, Uri.parse(it.uri)) },
+    openTrack: (Track) -> PcmSource = { FileSource(context, it.uri.toUri()) },
     openSink: (sampleRate: Int, lowLatency: Boolean) -> PcmSink? = { rate, lowLatency -> AudioTrackSink.open(rate, lowLatency) },
     loadImpulse: (PcmDspProcessor, DspSetup) -> Unit = { _, _ -> }
 ) {

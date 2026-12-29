@@ -1,5 +1,6 @@
 package com.example.audio
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
@@ -92,6 +93,8 @@ class OutputMonitor(context: Context, private val onChange: (AudioOutput) -> Uni
         return if (rate in 8_000..768_000) rate else 48_000
     }
 
+    // Only numbers that Android reports, or on older versions never does.
+    @SuppressLint("InlinedApi")
     companion object {
         val MUSIC: AudioAttributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)

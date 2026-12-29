@@ -154,7 +154,6 @@ class PlayerCore(
     fun seekTo(ms: Long) {
         val s = session ?: return
         if (!_state.value.isLocalTrack) return
-        positionMs = max(0, ms)
         s.seek(max(0, ms))
         _state.update { it.copy(seeks = it.seeks + 1) }
     }
@@ -181,9 +180,8 @@ class PlayerCore(
         if (index !in state.queue.indices) return
         val s = session
         if (s == null || state.special != null) return playTracks(state.queue, index)
-        positionMs = 0
-        updateIfCurrent(s) { it.copy(status = PlayerStatus.PLAYING, index = index) }
         s.jump(index)
+        updateIfCurrent(s) { it.copy(status = PlayerStatus.PLAYING, index = index) }
     }
 
     fun setRepeat(mode: RepeatMode) = _state.update { it.copy(repeat = mode) }
@@ -279,12 +277,16 @@ class PlayerCore(
             if (value) runCatching { sink?.pause() }
         }
 
-        fun seek(ms: Long) = request { seekMs = ms }
+        fun seek(ms: Long) = request {
+            seekMs = ms
+            positionMs = ms
+        }
 
         fun jump(to: Int) = request {
             jumpTo = to
             seekMs = -1
             paused = false
+            positionMs = 0
         }
 
         fun applyVolume() {
@@ -385,9 +387,10 @@ class PlayerCore(
             Next.END
         }
 
-        private fun publish(source: PcmSource) {
-            val out = sink ?: return
-            updateIfCurrent(this) { s ->
+        private fun publish(source: PcmSource) = lock.withLock {
+            val out = sink
+            // Files can take long to open. If another one was chosen meanwhile, that one is shown already.
+            if (jumpTo < 0 && out != null) updateIfCurrent(this) { s ->
                 s.copy(
                     queue = if (special != null) s.queue else s.queue.mapIndexed { i, t ->
                         if (i == index) t.copy(title = source.title ?: t.title, artist = source.artist ?: t.artist) else t
@@ -414,7 +417,7 @@ class PlayerCore(
                     }
                     if (seekMs < 0) {
                         if (!paused) return null
-                        changed.await()
+                        awaitRequest()
                     }
                     seekMs.also { seekMs = -1 }
                 }
@@ -424,8 +427,14 @@ class PlayerCore(
                 resampler?.reset()
                 lock.withLock { restartSink() }
                 baseMs = ms
-                positionMs = ms
+                showPosition(ms)
             }
+        }
+
+        /** For the time of a pause, with the exact position where the sound has stopped. The lock has to be held. */
+        private fun awaitRequest() {
+            sink?.let(::updatePosition)
+            changed.await()
         }
 
         /** Drops the buffered sound, so that a jump is heard at once. */
@@ -480,7 +489,7 @@ class PlayerCore(
             var reopened = false
             while (done < frames) {
                 val out = lock.withLock {
-                    while (paused && !quit && seekMs < 0 && jumpTo < 0) changed.await()
+                    while (paused && !quit && seekMs < 0 && jumpTo < 0) awaitRequest()
                     if (quit || seekMs >= 0 || jumpTo >= 0) return
                     sink!!.also { it.play() }
                 }
@@ -505,17 +514,23 @@ class PlayerCore(
 
         private fun updatePosition(out: PcmSink) {
             val ms = baseMs + max(0, out.playedFrames - baseFrame) * 1000 / out.sampleRate
-            positionMs = if (durationMs > 0) min(ms, durationMs) else ms
+            showPosition(if (durationMs > 0) min(ms, durationMs) else ms)
         }
+
+        /** Whoever asked for a jump, or for another sound, has set the new position already. */
+        private fun showPosition(ms: Long) = lock.withLock { if (!quit && seekMs < 0 && jumpTo < 0) positionMs = ms }
 
         /** Lets echoes end naturally and waits until everything has been heard, by playing silence meanwhile. */
         private fun finishSound() {
             var lastSound = written + processor.latencySamples
             val end = written + TAIL_SECONDS * sinkRate
-            while (!isQuit() && !wantsToGoOn() && (sink ?: return).playedFrames < lastSound) {
+            // On a busy phone the output can run dry. That does not mean that the echo is over.
+            var echo = true
+            while (!isQuit() && !wantsToGoOn() && (echo || (sink ?: return).playedFrames < lastSound)) {
                 buffer.fill(0f)
                 output(buffer, CHUNK)
-                if (written < end && buffer.any { abs(it) > 1e-4f }) lastSound = written
+                echo = written < end && buffer.any { abs(it) > 1e-4f }
+                if (echo) lastSound = written
             }
         }
     }

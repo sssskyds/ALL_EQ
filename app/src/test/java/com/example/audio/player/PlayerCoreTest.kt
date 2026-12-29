@@ -11,6 +11,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Collections
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.min
@@ -48,7 +49,7 @@ class PlayerCoreTest {
     }
 
     /** Plays [speed] times faster than real time from a buffer of 100 ms. */
-    private inner class FakeSink(override val sampleRate: Int, private val speed: Int = 20) : PcmSink {
+    private inner class FakeSink(override val sampleRate: Int, private val speed: Int) : PcmSink {
         override val isFloat = true
         override val sessionId = 77
         val data = CopyOnWriteArrayList<Float>()
@@ -128,10 +129,11 @@ class PlayerCoreTest {
     private val errors: MutableList<String> = Collections.synchronizedList(ArrayList())
     private val sources = HashMap<String, () -> PcmSource>()
     private var allowedRates: Set<Int>? = null
+    private var speed = 20
     private val core = PlayerCore(
         PcmDspProcessor(),
         openTrack = { sources[it.uri]?.invoke() ?: throw PlaybackException("The file is gone.") },
-        openSink = { rate, _ -> if (allowedRates?.contains(rate) == false) null else FakeSink(rate) },
+        openSink = { rate, _ -> if (allowedRates?.contains(rate) == false) null else FakeSink(rate, speed) },
         onError = { errors += it }
     )
 
@@ -183,8 +185,8 @@ class PlayerCoreTest {
         core.pause()
         assertEquals(PlayerStatus.PAUSED, core.state.value.status)
         assertFalse(sinks[0].playing)
-        Thread.sleep(20)
-        val at = core.positionMs
+        val at = sinks[0].playedFrames * 1000 / 48_000
+        until("the exact position") { core.positionMs == at }
         val frames = sinks[0].data.size
         Thread.sleep(60)
         assertEquals(at, core.positionMs)
@@ -240,6 +242,37 @@ class PlayerCoreTest {
         core.previous()
         until("the start of c") { core.positionMs in 1..3_000 }
         assertEquals("first goes to the start of the same file", 2, core.state.value.index)
+    }
+
+    @Test
+    fun `quick choices are shown at once, however long files take to open`() {
+        val opened = CountDownLatch(1)
+        val tenMinutes = 48_000 * 600
+        for (name in listOf("a", "d")) sources[name] = { FakeSource(0.25f, tenMinutes) }
+        sources["b"] = { opened.await(); FakeSource(0.25f, tenMinutes) }
+        sources["c"] = { Thread.sleep(100); FakeSource(0.25f, tenMinutes) }
+        core.playTracks(tracks("a", "b", "c", "d"))
+        until("a plays") { core.positionMs > 50 }
+        core.seekTo(300_000)
+        until("the middle of a") { core.positionMs > 300_050 }
+        core.next()
+        Thread.sleep(20)
+        assertEquals(1, core.state.value.index)
+        assertEquals("not the position in the file before", 0, core.positionMs)
+        core.next()
+        opened.countDown()
+        until("c plays") {
+            assertEquals("b was skipped", 2, core.state.value.index)
+            assertTrue("at ${core.positionMs}", core.positionMs < 300_000)
+            core.positionMs > 50
+        }
+        core.next()
+        assertEquals(3, core.state.value.index)
+        core.seekTo(30_000)
+        until("later in d") {
+            assertTrue("at ${core.positionMs}", core.positionMs >= 30_000)
+            core.positionMs > 30_050
+        }
     }
 
     @Test
@@ -362,7 +395,15 @@ class PlayerCoreTest {
     }
 
     @Test
-    fun `echoes end naturally`() {
+    fun `echoes end naturally`() = checkEcho()
+
+    @Test
+    fun `an output that runs dry does not cut echoes off`() {
+        speed = 100_000
+        checkEcho()
+    }
+
+    private fun checkEcho() {
         sources["a"] = { FakeSource(0.25f, 24_000) }
         core.setSetup(DspSetup(DspConfig(limiterEnabled = false, reverbEnabled = true, reverbWetSignal = 100)))
         core.playTracks(tracks("a"))

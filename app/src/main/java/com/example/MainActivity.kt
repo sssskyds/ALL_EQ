@@ -9,6 +9,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import com.example.audio.AudioGraph
+import com.example.audio.ViperDspService
 import com.example.audio.ViperEngineHolder
 import com.example.ui.ViperApp
 import com.example.ui.theme.ViperFxTheme
@@ -41,6 +42,12 @@ class MainActivity : ComponentActivity() {
         // Android may have refused both while the app was in the background.
         graph.updateService()
         graph.engine.refreshOutput()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The user may just have allowed notifications.
+        ViperDspService.showNotification(this)
     }
 
     override fun onStop() {

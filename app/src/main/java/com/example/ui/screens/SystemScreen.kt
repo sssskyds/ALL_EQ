@@ -174,18 +174,19 @@ private fun BackgroundPanel(settings: AppSettings, controller: DspController) {
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) controller.message("It works without the notification, too. You only miss its buttons.")
     }
+    fun change(on: Boolean, change: (AppSettings) -> AppSettings) {
+        controller.changeSettings(change)
+        val mayAsk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        if (on && mayAsk) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+    }
     StudioPanel {
         PanelHeader("Background", "Keep your sound while you use other apps", Icons.Filled.NotificationsActive, ViperAmber, active = settings.backgroundEnabled)
         SettingToggleRow(
             "Keep working in the background", "A notification shows that it is on and lets you switch it off", settings.backgroundEnabled, "switch_foreground_service", ViperAmber
-        ) { on ->
-            controller.changeSettings { it.copy(backgroundEnabled = on) }
-            val mayAsk = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-            if (on && mayAsk) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
+        ) { on -> change(on) { it.copy(backgroundEnabled = on) } }
         SettingToggleRow("Start with the phone", "Also after an update of this app. Needs the background mode", settings.startOnBoot, "switch_start_on_boot", ViperAmber) { on ->
-            controller.changeSettings { it.copy(startOnBoot = on) }
+            change(on) { it.copy(startOnBoot = on) }
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) QuietButton("Add a switch to Quick Settings", Modifier.testTag("add_tile_button"), accentColor = ViperAmber) { requestTile(context, controller) }
         else Text("Tip: edit your Quick Settings to add the ViperFX switch.", style = MaterialTheme.typography.bodySmall, color = ViperInkSecondary)

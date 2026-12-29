@@ -1,5 +1,6 @@
 package com.example.audio
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioManager
 import android.media.projection.MediaProjection
@@ -16,14 +17,20 @@ import com.example.data.ImpulseStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
 /** The screen, the service, the Quick Settings tile and the boot receiver all use the same [AudioGraph]. */
 object ViperEngineHolder {
+    // It keeps the application, which lives as long as the process anyway, never a screen.
+    @SuppressLint("StaticFieldLeak")
     private var graph: AudioGraph? = null
 
     fun get(context: Context): AudioGraph = synchronized(this) {
@@ -42,7 +49,10 @@ class AudioGraph(private val context: Context) {
     val player = HybridAudioPlayer(context, loadImpulse = ::loadImpulse)
 
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-    private var projection: MediaProjection? = null
+    private val _projection = MutableStateFlow<MediaProjection?>(null)
+
+    /** Android's permission to capture, while it is in use. */
+    val projection: StateFlow<MediaProjection?> = _projection.asStateFlow()
     private val missingImpulses = HashSet<String>()
 
     /** Whether anything has to go on while the app is not on the screen. */
@@ -128,12 +138,13 @@ class AudioGraph(private val context: Context) {
             permission.stop()
             return
         }
-        endCapture()
-        projection = permission
+        // This comes first, because Android takes the permission away as soon as the service does not name this purpose.
+        val previous = _projection.getAndUpdate { permission }
+        runCatching { previous?.stop() }
         val name = context.packageManager.getApplicationLabel(app).toString()
         permission.registerCallback(object : MediaProjection.Callback() {
             override fun onStop() {
-                if (projection === permission) player.stop()
+                if (projection.value === permission) player.stop()
             }
         }, Handler(Looper.getMainLooper()))
         engine.setCapture(packageName)
@@ -146,7 +157,7 @@ class AudioGraph(private val context: Context) {
     private fun muteOriginal(packageName: String): Boolean {
         engine.setCapture(packageName, mute = true)
         val end = SystemClock.elapsedRealtime() + MUTE_TIMEOUT_MS
-        while (SystemClock.elapsedRealtime() < end) {
+        while (SystemClock.elapsedRealtime() < end && projection.value != null) {
             val sessions = engine.diagnostics.value.hal.sessions
             if (sessions.any { it.isMuted && it.hasControl && it.packageName == packageName }) return true
             Thread.sleep(10)
@@ -155,8 +166,7 @@ class AudioGraph(private val context: Context) {
     }
 
     private fun endCapture() {
-        val p = projection ?: return
-        projection = null
+        val p = _projection.getAndUpdate { null } ?: return
         engine.setCapture(null)
         runCatching { p.stop() }
     }
@@ -164,6 +174,6 @@ class AudioGraph(private val context: Context) {
     // endregion
 
     private companion object {
-        const val MUTE_TIMEOUT_MS = 1_000
+        const val MUTE_TIMEOUT_MS = 6_000
     }
 }

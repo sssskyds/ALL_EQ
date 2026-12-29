@@ -3,8 +3,6 @@ package com.example.ui
 import android.app.Application
 import android.content.Intent
 import android.net.Uri
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -70,7 +68,6 @@ abstract class ScreenTest {
     protected fun node(tag: String): SemanticsNodeInteraction = compose.onNodeWithTag(tag)
     protected fun exists(tag: String) = compose.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty()
     protected fun shows(text: String) = compose.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
-    protected fun description(tag: String) = node(tag).fetchSemanticsNode().config.getOrNull(SemanticsProperties.ContentDescription)?.singleOrNull()
 
     /** Storage, imports and the player have their own threads. */
     protected fun until(what: String, condition: () -> Boolean) = compose.waitUntil(what, 5_000) {

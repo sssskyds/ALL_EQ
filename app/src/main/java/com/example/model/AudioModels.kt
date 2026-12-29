@@ -151,15 +151,15 @@ data class ParametricFilter(
 data class SosSection(val b0: Double, val b1: Double, val b2: Double, val a1: Double, val a2: Double)
 
 enum class BassMode(val label: String, val description: String) {
-    NATURAL("Natural Bass", "Balanced warm low-end extension"),
-    PURE_BASS_PLUS("Pure Bass+", "Tight punchy kick & mid-bass slam"),
-    SUBWOOFER("Subwoofer", "Deep sub-60Hz rumble & chest punch")
+    NATURAL("Natural Bass", "A gentle lift around the chosen frequency"),
+    PURE_BASS_PLUS("Pure Bass+", "A stronger lift around the chosen frequency, with more overtones"),
+    SUBWOOFER("Subwoofer", "Lifts everything below the chosen frequency, with the most overtones")
 }
 
 enum class ClarityMode(val label: String, val description: String) {
-    NATURAL("Natural", "Clean airy vocal and upper-mid sheen"),
-    OZONE_PLUS("OZone+", "Harmonic exciter sparkle & crisp transients"),
-    XHIFI("XHiFi", "Lifts the top octaves for extra definition")
+    NATURAL("Natural", "Lifts voices and treble gently"),
+    OZONE_PLUS("OZone+", "Strong treble with slightly leaner low mids"),
+    XHIFI("XHiFi", "Lifts the treble, most of all the highest octave")
 }
 
 enum class AnalogXLevel(val label: String, val drive: Float) {
@@ -196,14 +196,14 @@ enum class ReverbSpace(val label: String, val presetCode: Short) {
 }
 
 enum class ModulationEffect(val label: String, val description: String) {
-    OFF("Off", "Bypass special modulation effects"),
-    FLANGE("Flange", "Classic sweeping jet-plane comb delay"),
-    INVERT_FLANGE("Invert Flange", "Hollow out-of-phase flanger sweep"),
-    SLOW_CHORUS("Slow Chorus", "Lush shimmering stereo doubling"),
-    PHASE_SHIFT("Phase Shift", "Warm swirling all-pass phaser"),
-    INVERT_PHASE_SHIFT("Invert Phase", "Deep inverted stereo phase notch"),
-    ROBOT_1("Robot 1", "Metallic 90Hz ring-modulator synth voice"),
-    ROBOT_2("Robot 2", "Harmonic dual-carrier vocoder shimmer")
+    OFF("Off", "No modulation"),
+    FLANGE("Flange", "A sweeping comb filter, like a passing jet"),
+    INVERT_FLANGE("Invert Flange", "The same with inverted phase, which sounds hollow"),
+    SLOW_CHORUS("Slow Chorus", "Slowly moving copies, as if played twice"),
+    PHASE_SHIFT("Phase Shift", "Notches that slowly move through the sound"),
+    INVERT_PHASE_SHIFT("Invert Phase", "The same with inverted phase"),
+    ROBOT_1("Robot 1", "A metallic voice: ring modulation at 92 Hz"),
+    ROBOT_2("Robot 2", "A brighter one, at 138 and 276 Hz")
 }
 
 /** How quickly the automatic gain follows the music. Every strength settles on the same target loudness. */
@@ -320,9 +320,6 @@ data class DdcProfile(
     val sections44k: List<SosSection> = emptyList(),
     val curvePoints: List<CurvePoint> = emptyList()
 ) {
-    val hasExactData: Boolean
-        get() = filters.isNotEmpty() || sections48k.isNotEmpty() || sections44k.isNotEmpty() || curvePoints.isNotEmpty()
-
     /** The curve to draw or interpolate when there are no exact filters. */
     val points: List<CurvePoint>
         get() = when {

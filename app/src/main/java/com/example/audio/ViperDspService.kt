@@ -49,7 +49,8 @@ class ViperDspService : Service() {
         val effectsOn: Boolean,
         val preset: String,
         val status: String,
-        val equalizer: Boolean
+        val equalizer: Boolean,
+        val capture: Boolean
     )
 
     private val stopPausedPlayer = Runnable { if (!graph.player.state.value.isPlaying) graph.player.stop() }
@@ -112,7 +113,7 @@ class ViperDspService : Service() {
         if (observing) return
         observing = true
         scope.launch {
-            combine(graph.controller.state, graph.player.state, graph.engine.diagnostics) { _, _, _ -> content() }
+            combine(graph.controller.state, graph.player.state, graph.engine.diagnostics, graph.projection) { _, _, _, _ -> content() }
                 .distinctUntilChanged()
                 .collect(::show)
         }
@@ -125,7 +126,8 @@ class ViperDspService : Service() {
             effectsOn = s.settings.masterEnabled,
             preset = s.presetName + if (s.isPresetChanged) " (changed)" else "",
             status = graph.engine.diagnostics.value.statusMessage,
-            equalizer = s.settings.backgroundEnabled && !s.stopped
+            equalizer = s.settings.backgroundEnabled && !s.stopped,
+            capture = graph.projection.value != null
         )
     }
 
@@ -152,7 +154,7 @@ class ViperDspService : Service() {
     private fun goForeground(startsCapture: Boolean = false): Boolean = runCatching {
         val content = content()
         val notification = if (content.player.isActive) playerNotification(content) else equalizerNotification(content)
-        val types = types(content, startsCapture || content.player.isCapture)
+        val types = types(content, startsCapture || content.capture)
         if (isForeground && types == shownTypes) getSystemService(NotificationManager::class.java)?.notify(NOTIFICATION_ID, notification)
         else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) startForeground(NOTIFICATION_ID, notification, types)
         else startForeground(NOTIFICATION_ID, notification)
@@ -282,6 +284,11 @@ class ViperDspService : Service() {
         /** Returns false if Android does not allow it, which can happen while the app is in the background. */
         fun start(context: Context): Boolean =
             isForeground || start(context, Intent(context, ViperDspService::class.java).setAction(ACTION_START))
+
+        /** Android keeps no notification from the time before the user has allowed them. */
+        fun showNotification(context: Context) {
+            if (isForeground) runCatching { context.startService(Intent(context, ViperDspService::class.java).setAction(ACTION_START)) }
+        }
 
         /** [result] and [permission] come from Android's question whether the app may capture sound. */
         fun startCapture(context: Context, packageName: String, result: Int, permission: Intent): Boolean = start(
