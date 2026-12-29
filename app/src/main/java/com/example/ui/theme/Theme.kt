@@ -30,6 +30,10 @@ private val ViperDarkColorScheme = darkColorScheme(
     surfaceContainerLow = ViperRack,
     surfaceContainer = ViperPanel,
     surfaceContainerHigh = ViperPanelHigh,
+    // Messages at the bottom of the screen.
+    inverseSurface = ViperPanelHigh,
+    inverseOnSurface = ViperInkPrimary,
+    inversePrimary = ViperEmerald,
     outline = ViperHairline,
     outlineVariant = ViperHairline,
     error = ViperCoral,

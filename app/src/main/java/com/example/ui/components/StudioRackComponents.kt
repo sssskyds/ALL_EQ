@@ -31,12 +31,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -45,6 +48,7 @@ import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.example.model.EffectIntensity
@@ -57,6 +61,7 @@ import com.example.ui.theme.ViperOnEmerald
 import com.example.ui.theme.ViperPanel
 import com.example.ui.theme.ViperRack
 import com.example.ui.theme.ViperSlot
+import kotlin.math.min
 
 private val PanelShape = RoundedCornerShape(18.dp)
 private val ControlShape = RoundedCornerShape(10.dp)
@@ -236,6 +241,7 @@ fun ModeChip(
     accentColor: Color,
     modifier: Modifier = Modifier,
     testTag: String = "",
+    sidePadding: Dp = 11.dp,
     onClick: () -> Unit
 ) {
     Surface(
@@ -248,7 +254,7 @@ fun ModeChip(
         color = if (selected) accentColor.copy(alpha = 0.16f) else ViperSlot,
         border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accentColor else ViperHairline)
     ) {
-        Box(modifier = Modifier.padding(horizontal = 11.dp, vertical = 8.dp), contentAlignment = Alignment.Center) {
+        Box(modifier = Modifier.padding(horizontal = sidePadding, vertical = 8.dp), contentAlignment = Alignment.Center) {
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelMedium,
@@ -334,15 +340,19 @@ fun IntensityModeRow(
     onSelect: (EffectIntensity) -> Unit
 ) {
     Column(modifier = Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-        Text(label, style = MaterialTheme.typography.labelMedium, color = ViperInkSecondary)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = MaterialTheme.typography.bodyMedium, color = ViperInkSecondary, modifier = Modifier.weight(1f))
+            if (isFactor) Text(factor(selected), style = MaterialTheme.typography.labelLarge, color = accentColor)
+        }
         Row(modifier = Modifier.fillMaxWidth().selectableGroup(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             EffectIntensity.entries.forEach { level ->
                 ModeChip(
-                    label = if (isFactor) "${level.shortLabel} ${factor(level)}" else level.shortLabel,
+                    label = level.shortLabel,
                     selected = selected == level,
                     accentColor = accentColor,
                     modifier = Modifier.weight(1f),
                     testTag = "${tagPrefix}_${level.name.lowercase()}",
+                    sidePadding = 4.dp,
                     onClick = { onSelect(level) }
                 )
             }
@@ -353,6 +363,13 @@ fun IntensityModeRow(
 private fun factor(level: EffectIntensity): String {
     val m = level.gainMultiplier
     return (if (m % 1f == 0f) "${m.toInt()}" else "$m") + "×"
+}
+
+/** For labels in places that cannot grow, such as the tabs. There, the text size of the phone counts up to a limit. */
+@Composable
+fun LimitedTextSize(content: @Composable () -> Unit) {
+    val density = LocalDensity.current
+    CompositionLocalProvider(LocalDensity provides Density(density.density, min(density.fontScale, 1.25f)), content = content)
 }
 
 /** A short explanation or warning, with up to two answers. */
@@ -376,10 +393,16 @@ fun NoticeBar(
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 if (title != null) Text(title, style = MaterialTheme.typography.titleSmall, color = accentColor)
                 Text(text, style = MaterialTheme.typography.bodySmall, color = ViperInkPrimary)
-                if (actions != null) Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) { actions() }
+                if (actions != null) Row(horizontalArrangement = Arrangement.spacedBy(20.dp)) { actions() }
             }
         }
     }
+}
+
+/** An answer to a [NoticeBar]. It starts exactly below the text. */
+@Composable
+fun NoticeAction(text: String, color: Color, onClick: () -> Unit) {
+    TextButton(onClick = onClick, contentPadding = PaddingValues(vertical = 8.dp)) { Text(text, color = color) }
 }
 
 @Composable

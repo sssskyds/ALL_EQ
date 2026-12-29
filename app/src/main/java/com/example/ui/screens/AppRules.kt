@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Android
 import androidx.compose.material.icons.filled.Apps
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
@@ -154,12 +155,17 @@ private fun RuleRow(rule: PerAppProfileRule, sound: String, isPlaying: Boolean, 
 internal fun AppIcon(packageName: String, size: Dp) {
     val context = LocalContext.current
     val pixels = with(LocalDensity.current) { size.roundToPx() }
+    var isMissing by remember(packageName) { mutableStateOf(false) }
     val icon by produceState<ImageBitmap?>(null, packageName) {
         value = withContext(Dispatchers.IO) { InstalledApps.icon(context, packageName, pixels) }?.asImageBitmap()
+        isMissing = value == null
     }
     val bitmap = icon
     if (bitmap != null) Image(bitmap, contentDescription = null, modifier = Modifier.size(size))
-    else Box(Modifier.size(size).clip(RoundedCornerShape(8.dp)).background(ViperSlot))
+    else Box(Modifier.size(size).clip(RoundedCornerShape(8.dp)).background(ViperSlot), contentAlignment = Alignment.Center) {
+        // The app was removed from the phone.
+        if (isMissing) Icon(Icons.Filled.Android, contentDescription = null, tint = ViperInkMuted, modifier = Modifier.size(size * 0.6f))
+    }
 }
 
 /** All apps of the phone. The ones that play something are at the top. */

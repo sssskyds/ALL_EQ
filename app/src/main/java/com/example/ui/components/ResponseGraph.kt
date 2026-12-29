@@ -9,7 +9,6 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
@@ -24,6 +23,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -40,8 +40,10 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.drawText
 import androidx.compose.ui.text.rememberTextMeasurer
-import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.unit.toSize
 import com.example.audio.dsp.ToneCurve
 import com.example.model.EqBands
 import com.example.model.formatFrequencyShort
@@ -60,15 +62,16 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
 
-/** A slider or a filter, shown as a dot. */
-data class GraphNode(val hz: Float, val db: Float, val enabled: Boolean = true)
+/** A slider or a filter, shown as a dot [db] above [zeroDb]. */
+data class GraphNode(val hz: Float, val db: Float, val enabled: Boolean = true, val zeroDb: Float = 0f)
 
 /** Converts between the screen and frequency and gain. The frequency axis runs from 20 Hz to 20 kHz, in octaves. */
-internal class GraphScale(val width: Float, val height: Float, val rangeDb: Float) {
-    fun x(hz: Float): Float = (ln(hz.coerceIn(MIN_HZ, MAX_HZ) / MIN_HZ) / SPAN) * width
-    fun y(db: Float): Float = height / 2f * (1f - (db / rangeDb).coerceIn(-1f, 1f))
-    fun hz(x: Float): Float = MIN_HZ * (MAX_HZ / MIN_HZ).pow((x / width).coerceIn(0f, 1f))
-    fun db(y: Float): Float = rangeDb * (1f - 2f * (y / height).coerceIn(0f, 1f))
+internal class GraphScale(val area: Rect, val rangeDb: Float) {
+    fun x(hz: Float): Float = area.left + (ln(hz.coerceIn(MIN_HZ, MAX_HZ) / MIN_HZ) / SPAN) * area.width
+    fun y(db: Float): Float = area.top + area.height / 2f * (1f - (db / rangeDb).coerceIn(-1f, 1f))
+    fun hz(x: Float): Float = MIN_HZ * (MAX_HZ / MIN_HZ).pow(((x - area.left) / area.width).coerceIn(0f, 1f))
+    fun db(y: Float): Float = rangeDb * (1f - 2f * ((y - area.top) / area.height).coerceIn(0f, 1f))
+    fun at(node: GraphNode) = Offset(x(node.hz), y(node.zeroDb + node.db))
 
     companion object {
         const val MIN_HZ = 20f
@@ -80,6 +83,14 @@ internal class GraphScale(val width: Float, val height: Float, val rangeDb: Floa
         fun rangeFor(highest: Float): Float = RANGES.firstOrNull { highest <= it } ?: RANGES.last()
     }
 }
+
+/** The curve inside its frame. The space for the numbers around it grows with the text size of the phone. */
+internal fun Density.plotArea(size: Size) = Rect(
+    left = 14.dp.toPx() + 21.sp.toPx(),
+    top = 4.dp.toPx() + 8.sp.toPx(),
+    right = size.width - 12.dp.toPx(),
+    bottom = size.height - 6.dp.toPx() - 16.sp.toPx()
+)
 
 /**
  * What a stroke of the finger does to the sliders. Those it passes take the height where the stroke crosses them, so
@@ -126,7 +137,7 @@ fun ResponseGraph(
     onMoveNode: ((index: Int, hz: Float, db: Float) -> Unit)? = null
 ) {
     val total = remember(curve) { FloatArray(ToneCurve.GRID.size) { curve.db(ToneCurve.GRID[it]).toFloat() } }
-    val highest = max(total.maxOf { abs(it) }, nodes.maxOfOrNull { abs(it.db) } ?: 0f)
+    val highest = max(total.maxOf { abs(it) }, nodes.maxOfOrNull { abs(it.zeroDb + it.db) } ?: 0f)
     // The scale must not change under the finger.
     var heldRange by remember { mutableStateOf<Float?>(null) }
     val range = heldRange ?: GraphScale.rangeFor(highest)
@@ -150,14 +161,13 @@ fun ResponseGraph(
             .border(1.dp, ViperHairline, RoundedCornerShape(16.dp))
             .testTag("eq_curve_canvas")
             .semantics { contentDescription = describe(curve) }
-            .padding(start = 10.dp, end = 10.dp, top = 12.dp, bottom = 22.dp)
             .pointerInput(free) {
                 awaitEachGesture {
                     // A touch that stops the scrolling screen is taken already and is not meant for the curve.
                     val down = awaitFirstDown()
-                    val scale = GraphScale(size.width.toFloat(), size.height.toFloat(), currentRange)
+                    val scale = GraphScale(plotArea(size.toSize()), currentRange)
                     try {
-                        if (free) moveNodes(down, size, scale, { currentNodes }, currentSelected, { heldRange = it }, select) { i, hz, db -> move?.invoke(i, hz, db) }
+                        if (free) moveNodes(down, scale, { currentNodes }, currentSelected, { heldRange = it }, select) { i, hz, db -> move?.invoke(i, hz, db) }
                         else {
                             val bands = currentNodes.map { it.hz }
                             stroke(down, onStart = { heldRange = scale.rangeDb }) { from, to -> draw(strokeChanges(from, to, bands, scale)) }
@@ -168,7 +178,8 @@ fun ResponseGraph(
                 }
             }
             .drawWithCache {
-                val scale = GraphScale(size.width, size.height, range)
+                val area = plotArea(size)
+                val scale = GraphScale(area, range)
                 val totalPath = Path().apply {
                     total.forEachIndexed { i, db ->
                         val x = scale.x(ToneCurve.GRID[i].toFloat())
@@ -177,12 +188,12 @@ fun ResponseGraph(
                 }
                 val fill = Path().apply {
                     addPath(totalPath)
-                    lineTo(size.width, scale.y(0f))
-                    lineTo(0f, scale.y(0f))
+                    lineTo(area.right, scale.y(0f))
+                    lineTo(area.left, scale.y(0f))
                     close()
                 }
                 val nodePath = if (free || nodes.isEmpty()) null else Path().apply {
-                    nodes.forEachIndexed { i, n -> if (i == 0) moveTo(scale.x(n.hz), scale.y(n.db)) else lineTo(scale.x(n.hz), scale.y(n.db)) }
+                    nodes.forEachIndexed { i, n -> scale.at(n).let { if (i == 0) moveTo(it.x, it.y) else lineTo(it.x, it.y) } }
                 }
                 val line = Brush.horizontalGradient(if (active) listOf(ViperAmber, ViperEmerald, ViperCyan) else listOf(ViperInkMuted, ViperInkMuted))
                 val shade = Brush.verticalGradient(
@@ -198,25 +209,31 @@ fun ResponseGraph(
                 val dot = (if (small) 3.5.dp else 5.dp).toPx()
 
                 onDrawBehind {
-                    gridDb.forEach { db ->
+                    gridDb.forEachIndexed { i, db ->
                         val y = scale.y(db)
-                        if (db == 0f) drawLine(ViperInkMuted.copy(alpha = 0.6f), Offset(0f, y), Offset(size.width, y), 1.4f)
-                        else drawLine(ViperHairline, Offset(0f, y), Offset(size.width, y), 1f, pathEffect = dashes)
+                        val text = dbLabels[i]
+                        drawText(text, topLeft = Offset(area.left - 6.dp.toPx() - text.size.width, y - text.size.height / 2f))
+                        val from = Offset(area.left, y)
+                        if (db == 0f) drawLine(ViperInkMuted.copy(alpha = 0.6f), from, Offset(area.right, y), 1.4f)
+                        else drawLine(ViperHairline, from, Offset(area.right, y), 1f, pathEffect = dashes)
                     }
                     gridHz.forEach { hz ->
                         val x = scale.x(hz.toFloat())
-                        drawLine(ViperHairline.copy(alpha = 0.55f), Offset(x, 0f), Offset(x, size.height), 1f)
+                        drawLine(ViperHairline.copy(alpha = 0.55f), Offset(x, area.top), Offset(x, area.bottom), 1f)
+                    }
+                    hzLabels.forEach { (hz, text) ->
+                        drawText(text, topLeft = Offset(scale.x(hz.toFloat()) - text.size.width / 2f, area.bottom + 4.dp.toPx()))
                     }
 
                     val bars = spectrum()
                     if (bars.isNotEmpty()) {
-                        val slot = size.width / bars.size
+                        val slot = area.width / bars.size
                         val barWidth = max(3f, slot * 0.62f)
                         val barBrush = Brush.verticalGradient(listOf(ViperAmber.copy(alpha = 0.34f), ViperEmerald.copy(alpha = 0.10f)))
                         bars.forEachIndexed { i, level ->
                             if (level > 0.02f) {
-                                val h = (size.height * 0.9f * level).coerceIn(3f, size.height)
-                                drawRoundRect(barBrush, Offset(i * slot + (slot - barWidth) / 2f, size.height - h), Size(barWidth, h), CornerRadius(3f, 3f))
+                                val h = (area.height * 0.9f * level).coerceIn(3f, area.height)
+                                drawRoundRect(barBrush, Offset(area.left + i * slot + (slot - barWidth) / 2f, area.bottom - h), Size(barWidth, h), CornerRadius(3f, 3f))
                             }
                         }
                     }
@@ -226,7 +243,7 @@ fun ResponseGraph(
                     drawPath(totalPath, line, style = Stroke(2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
 
                     nodes.forEachIndexed { i, n ->
-                        val at = Offset(scale.x(n.hz), scale.y(n.db))
+                        val at = scale.at(n)
                         val color = when {
                             !active || !n.enabled -> ViperInkMuted
                             n.db > 0.25f -> ViperEmerald
@@ -238,14 +255,6 @@ fun ResponseGraph(
                             drawCircle(ViperInkPrimary, dot * 1.5f, at)
                         } else drawCircle(color.copy(alpha = 0.25f), dot * 1.7f, at)
                         drawCircle(color, dot, at)
-                    }
-
-                    dbLabels.forEachIndexed { i, text ->
-                        val y = (scale.y(gridDb[i]) - if (i == 0) 0f else text.size.height + 1f).coerceAtLeast(0f)
-                        drawText(text, topLeft = Offset(0f, y))
-                    }
-                    hzLabels.forEach { (hz, text) ->
-                        drawText(text, topLeft = Offset(scale.x(hz.toFloat()) - text.size.width / 2f, size.height + 4.dp.toPx()))
                     }
                 }
             }
@@ -276,7 +285,6 @@ private suspend fun AwaitPointerEventScope.stroke(down: PointerInputChange, onSt
 /** A tap selects a filter. The selected one, or any one that is pulled sideways, follows the finger. */
 private suspend fun AwaitPointerEventScope.moveNodes(
     down: PointerInputChange,
-    size: IntSize,
     scale: GraphScale,
     nodes: () -> List<GraphNode>,
     selected: Int,
@@ -285,9 +293,9 @@ private suspend fun AwaitPointerEventScope.moveNodes(
     onMove: (index: Int, hz: Float, db: Float) -> Unit
 ) {
     val reach = 28.dp.toPx()
-    fun at(n: GraphNode) = Offset(scale.x(n.hz), scale.y(n.db))
-    val near = nodes().withIndex().filter { (at(it.value) - down.position).getDistance() < reach }
-    val hit = near.firstOrNull { it.index == selected } ?: near.minByOrNull { (at(it.value) - down.position).getDistance() } ?: return
+    fun distance(node: GraphNode) = (scale.at(node) - down.position).getDistance()
+    val near = nodes().withIndex().filter { distance(it.value) < reach }
+    val hit = near.firstOrNull { it.index == selected } ?: near.minByOrNull { distance(it.value) } ?: return
     val index = hit.index
     val pointer = if (index == selected) down.id else {
         val start = awaitTouchSlopOrCancellation(down.id) { change, over -> if (abs(over.x) > abs(over.y)) change.consume() }
@@ -302,10 +310,10 @@ private suspend fun AwaitPointerEventScope.moveNodes(
     }
     onHold(scale.rangeDb)
     // The filter keeps its distance to the finger, so that touching it does not move it.
-    val offset = at(hit.value) - down.position
+    val offset = scale.at(hit.value) - down.position
     drag(pointer) { change ->
         val to = change.position + offset
-        onMove(index, scale.hz(to.x.coerceIn(0f, size.width.toFloat())), scale.db(to.y))
+        onMove(index, scale.hz(to.x), scale.db(to.y) - hit.value.zeroDb)
         change.consume()
     }
 }

@@ -243,7 +243,6 @@ private fun NumberDialog(field: Field, value: Float, onDone: (Float) -> Unit, on
     var text by remember { mutableStateOf(TextFieldValue(old, TextRange(0, old.length))) }
     val number = text.text.trim().replace(',', '.').toFloatOrNull()?.takeIf { it in field.range }
     val focus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { focus.requestFocus() }
     fun done() {
         onDone(number ?: return)
         onDismiss()
@@ -266,6 +265,8 @@ private fun NumberDialog(field: Field, value: Float, onDone: (Float) -> Unit, on
                 modifier = Modifier.fillMaxWidth().focusRequester(focus).testTag("number_input"),
                 colors = studioFieldColors()
             )
+            // In here, because the window of a dialog gets its content later than the screen behind it.
+            LaunchedEffect(Unit) { focus.requestFocus() }
         },
         confirmButton = { TextButton(onClick = ::done, enabled = number != null, modifier = Modifier.testTag("number_done")) { Text("OK") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }

@@ -86,9 +86,9 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private enum class FxSection(val label: String) {
-    TONE("Tone & Analog"),
+    TONE("Tone"),
     SPATIAL("Spatial & FX"),
-    DYNAMICS("Dynamics & Output")
+    DYNAMICS("Dynamics")
 }
 
 private const val PLAYER_ONLY = "PLAYER ONLY"

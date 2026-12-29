@@ -7,6 +7,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
@@ -43,7 +44,6 @@ import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,6 +54,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -81,6 +82,7 @@ import com.example.ui.components.IntensityModeRow
 import com.example.ui.components.LabeledStudioSlider
 import com.example.ui.components.LevelMeter
 import com.example.ui.components.ModeChip
+import com.example.ui.components.NoticeAction
 import com.example.ui.components.NoticeBar
 import com.example.ui.components.PanelHeader
 import com.example.ui.components.PrecisionVerticalFader
@@ -133,7 +135,9 @@ fun EqualizerScreen(
             val filters = config.parametricFilters
             ResponseGraph(
                 curve = curve,
-                nodes = remember(filters) { filters.map { GraphNode(it.frequencyHz, if (it.type.hasGain) it.gainDb else 0f, it.enabled) } },
+                nodes = remember(filters, config.parametricPreampDb) {
+                    filters.map { GraphNode(it.frequencyHz, if (it.type.hasGain) it.gainDb else 0f, it.enabled, zeroDb = config.parametricPreampDb) }
+                },
                 active = active,
                 spectrum = { live.spectrum },
                 selectedNode = selectedFilter,
@@ -175,41 +179,49 @@ internal fun DspConfig.withFilter(index: Int, change: (com.example.model.Paramet
 
 @Composable
 private fun OutputRouteStrip(selected: OutputRoute, playing: OutputRoute, onSelect: (OutputRoute) -> Unit) {
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(14.dp))
             .background(ViperRack)
             .border(1.dp, ViperHairline, RoundedCornerShape(14.dp))
             .padding(4.dp)
-            .selectableGroup(),
-        horizontalArrangement = Arrangement.spacedBy(4.dp)
+            .selectableGroup()
     ) {
-        OutputRoute.entries.forEach { route ->
-            val isSelected = route == selected
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(if (isSelected) ViperPanel else ViperRack)
-                    .then(if (isSelected) Modifier.border(1.dp, ViperEmerald.copy(alpha = 0.5f), RoundedCornerShape(10.dp)) else Modifier)
-                    .selectable(selected = isSelected, role = Role.RadioButton, onClick = { onSelect(route) })
-                    .semantics { contentDescription = route.label + if (route == playing) ", playing now" else "" }
-                    .padding(vertical = 8.dp, horizontal = 4.dp)
-                    .testTag("route_${route.name.lowercase()}"),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Icon(routeIcon(route), contentDescription = null, tint = if (isSelected) ViperEmerald else ViperInkSecondary, modifier = Modifier.size(18.dp))
-                    if (route == playing) Box(Modifier.size(6.dp).clip(CircleShape).background(ViperEmerald))
+        // Two rows where the names would not fit into one: on narrow screens and with large text.
+        val inOneRow = if (maxWidth / LocalDensity.current.fontScale < 300.dp) 2 else 4
+        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            OutputRoute.entries.chunked(inOneRow).forEach { row ->
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    row.forEach { route -> RouteButton(route, isSelected = route == selected, isPlaying = route == playing, Modifier.weight(1f)) { onSelect(route) } }
                 }
-                Text(
-                    route.shortLabel, style = MaterialTheme.typography.labelSmall, color = if (isSelected) ViperInkPrimary else ViperInkSecondary,
-                    maxLines = 1, overflow = TextOverflow.Ellipsis
-                )
             }
         }
+    }
+}
+
+@Composable
+private fun RouteButton(route: OutputRoute, isSelected: Boolean, isPlaying: Boolean, modifier: Modifier, onSelect: () -> Unit) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (isSelected) ViperPanel else ViperRack)
+            .then(if (isSelected) Modifier.border(1.dp, ViperEmerald.copy(alpha = 0.5f), RoundedCornerShape(10.dp)) else Modifier)
+            .selectable(selected = isSelected, role = Role.RadioButton, onClick = onSelect)
+            .semantics { contentDescription = route.label + if (isPlaying) ", playing now" else "" }
+            .padding(vertical = 8.dp, horizontal = 4.dp)
+            .testTag("route_${route.name.lowercase()}"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Icon(routeIcon(route), contentDescription = null, tint = if (isSelected) ViperEmerald else ViperInkSecondary, modifier = Modifier.size(18.dp))
+            if (isPlaying) Box(Modifier.size(6.dp).clip(CircleShape).background(ViperEmerald))
+        }
+        Text(
+            route.shortLabel, style = MaterialTheme.typography.labelSmall, color = if (isSelected) ViperInkPrimary else ViperInkSecondary,
+            maxLines = 1, overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -237,8 +249,8 @@ private fun Notices(state: DspState, diagnostics: EngineDiagnostics, controller:
             accentColor = ViperCyan,
             modifier = Modifier.testTag("rule_banner")
         ) {
-            TextButton(onClick = controller::dismissRule) { Text("Use my sound", color = ViperCyan) }
-            TextButton(onClick = onOpenSystem) { Text("App rules", color = ViperCyan) }
+            NoticeAction("Use my sound", ViperCyan, onClick = controller::dismissRule)
+            NoticeAction("App rules", ViperCyan, onClick = onOpenSystem)
         }
     }
     if (state.loaded && state.route != state.output.route) NoticeBar(
@@ -247,7 +259,7 @@ private fun Notices(state: DspState, diagnostics: EngineDiagnostics, controller:
         accentColor = ViperAmber,
         modifier = Modifier.testTag("route_banner")
     ) {
-        TextButton(onClick = { controller.selectRoute(state.output.route) }) { Text("Use ${state.output.route.shortLabel}", color = ViperAmber) }
+        NoticeAction("Use ${state.output.route.shortLabel}", ViperAmber) { controller.selectRoute(state.output.route) }
     }
 }
 

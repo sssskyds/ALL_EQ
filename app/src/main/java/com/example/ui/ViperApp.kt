@@ -93,6 +93,7 @@ import com.example.audio.DspController
 import com.example.audio.DspState
 import com.example.audio.EngineDiagnostics
 import com.example.audio.player.HybridPlaybackState
+import com.example.ui.components.LimitedTextSize
 import com.example.ui.components.ModeChip
 import com.example.ui.components.PlayerBar
 import com.example.ui.components.QuietButton
@@ -234,7 +235,7 @@ private fun Rail(tab: ViperTab, onSelect: (ViperTab) -> Unit) {
                 onClick = { onSelect(t) },
                 modifier = Modifier.testTag(t.tag),
                 icon = { Icon(if (tab == t) t.selectedIcon else t.icon, contentDescription = null) },
-                label = { Text(t.label, style = MaterialTheme.typography.labelSmall) },
+                label = { LimitedTextSize { Text(t.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
                 colors = NavigationRailItemDefaults.colors(
                     selectedIconColor = ViperEmerald, selectedTextColor = ViperEmerald, indicatorColor = ViperEmeraldContainer,
                     unselectedIconColor = ViperInkSecondary, unselectedTextColor = ViperInkSecondary
@@ -253,7 +254,7 @@ private fun BottomBar(tab: ViperTab, onSelect: (ViperTab) -> Unit) {
                 onClick = { onSelect(t) },
                 modifier = Modifier.testTag(t.tag),
                 icon = { Icon(if (tab == t) t.selectedIcon else t.icon, contentDescription = null) },
-                label = { Text(t.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) },
+                label = { LimitedTextSize { Text(t.label, style = MaterialTheme.typography.labelSmall, maxLines = 1) } },
                 colors = NavigationBarItemDefaults.colors(
                     selectedIconColor = ViperEmerald, selectedTextColor = ViperEmerald, indicatorColor = ViperEmeraldContainer,
                     unselectedIconColor = ViperInkSecondary, unselectedTextColor = ViperInkSecondary
@@ -312,7 +313,7 @@ private fun StudioTopHeader(state: DspState, diagnostics: EngineDiagnostics, pla
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = ViperInkSecondary,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.testTag("header_status")
                     )
